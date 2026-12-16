@@ -64,7 +64,7 @@ function onEvent(e) {
     case 'settings': {
       const moved = S.settings.dir !== e.settings.dir;
       S.settings = e.settings;
-      if (moved) { S.files.clear(); S.fopen = new Set(['']); S.ftabs = []; S.factive = null; S.fcache.clear(); loadDir(''); }
+      if (moved) { pathIdx = null; S.files.clear(); S.fopen = new Set(['']); S.ftabs = []; S.factive = null; S.fcache.clear(); loadDir(''); }
       loadSpaces();
       break;
     }
@@ -561,7 +561,7 @@ function renderComposer() {
   $('#indep').closest('.sel').hidden = !fresh;
   $('#size').closest('.sel').hidden = !fresh;
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
-  $('#input').placeholder = fresh ? 'Describe the goal. The director plans it, the team does it, reviewers check it…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
+  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
   $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
 }
 
@@ -579,6 +579,7 @@ async function loadModels(hn) {
   S.models.set(hn, null);
   try { const j = await call('GET', `/api/models?harness=${encodeURIComponent(hn)}`); S.models.set(hn, j.models); } catch { S.models.set(hn, []); }
   schedule(); S.pop?.render?.();
+  if (document.activeElement === $('#input') && caretToken()?.kind === '/') openSuggest(); // a /model list waiting on this harness
 }
 const families = () => [...new Set([...S.accounts.values()].filter((a) => a.enabled !== false).map((a) => a.harness))].sort((a, b) => ['antigravity', 'claude', 'codex', 'opencode'].indexOf(a) - ['antigravity', 'claude', 'codex', 'opencode'].indexOf(b));
 const short = (hn) => ({ antigravity: 'agy', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', gemini: 'Gemini' }[hn] ?? hn);
@@ -889,9 +890,172 @@ function panelFiles(p) {
   if (f.truncated) p.append(h('p', 'note', `Showing the first 512 KB of ${fmtSize(f.size)}.`));
 }
 
+// ---------- composer: / commands and @ paths ----------
+/** Every file and folder of the workspace (folders end in /), read through /api/files and cached. */
+let pathIdx = null; let pathIdxDir = null; let pathIdxP = null;
+const SKIP_DIRS = new Set(['node_modules', '__pycache__', 'venv', '.venv', 'dist', 'build', 'target']);
+function paths() {
+  if (pathIdx && pathIdxDir === S.settings.dir) return Promise.resolve(pathIdx);
+  if (pathIdxP && pathIdxDir === S.settings.dir) return pathIdxP;
+  pathIdxDir = S.settings.dir;
+  const out = [];
+  const walk = async (path, depth) => {
+    if (depth > 5 || out.length > 4000) return;
+    let entries = S.files.get(path);
+    if (!entries) { try { entries = (await call('GET', `/api/files?path=${encodeURIComponent(path)}`)).entries; S.files.set(path, entries); } catch { return; } }
+    const dirs = [];
+    for (const e of entries) {
+      const full = path ? `${path}/${e.name}` : e.name;
+      if (e.dir) { if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue; out.push(`${full}/`); dirs.push(full); } else out.push(full);
+    }
+    await Promise.all(dirs.map((d) => walk(d, depth + 1)));
+  };
+  pathIdxP = walk('', 0).then(() => { pathIdx = out; pathIdxP = null; return out; });
+  return pathIdxP;
+}
+/** Rank paths for a query: name prefix, then name contains, then path contains; folders first on ties. */
+function rankPaths(all, q) {
+  q = q.toLowerCase();
+  if (!q) return all.filter((p) => !p.slice(0, -1).includes('/')).sort((a, b) => b.endsWith('/') - a.endsWith('/') || a.localeCompare(b)).slice(0, 50);
+  const score = (p) => {
+    const low = p.toLowerCase(); const name = low.replace(/\/$/, '').split('/').pop();
+    if (low.startsWith(q)) return 0; if (name.startsWith(q)) return 1; if (name.includes(q)) return 2; if (low.includes(q)) return 3;
+    let i = 0; for (const ch of low) if (ch === q[i]) i++; return i === q.length ? 4 : 9; // subsequence
+  };
+  return all.map((p) => [p, score(p)]).filter(([, s]) => s < 9).sort((a, b) => a[1] - b[1] || b[0].endsWith('/') - a[0].endsWith('/') || a[0].length - b[0].length).slice(0, 50).map(([p]) => p);
+}
+
+const ROLE_KEYS = ['director', 'lead', 'researcher', 'engineer', 'reviewer'];
+const HARN_KEYS = ['antigravity', 'claude', 'codex', 'opencode'];
+const modeNames = () => [...$('#mode').options].map((o) => o.value);
+const COMMANDS = [
+  { name: 'new', hint: 'Start a new chat', run: () => newChat() },
+  { name: 'clear', hint: 'Start fresh: a new chat in this workspace', run: () => newChat() },
+  { name: 'rename', args: '<name>', hint: 'Rename this chat', needsChat: true, run: (a, r) => a ? chatAct(r.id, { action: 'rename', title: a }) : toast('Usage: /rename <name>') },
+  { name: 'pin', hint: 'Pin this chat to the top', needsChat: true, run: (a, r) => chatAct(r.id, { action: 'pin', pinned: true }) },
+  { name: 'unpin', hint: 'Unpin this chat', needsChat: true, run: (a, r) => chatAct(r.id, { action: 'pin', pinned: false }) },
+  { name: 'delete', hint: 'Delete this chat (run twice to confirm)', needsChat: true, run: async (a, r) => {
+    if (S.armDelete !== r.id) { S.armDelete = r.id; setTimeout(() => { if (S.armDelete === r.id) S.armDelete = null; }, 6000); toast('Type /delete again within 6 seconds to delete this chat for good.', false); return; }
+    S.armDelete = null; if (await chatAct(r.id, { action: 'delete' })) toast('Chat deleted', false);
+  } },
+  { name: 'stop', hint: 'Stop the running chat', needsChat: true, run: (a, r) => call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)) },
+  { name: 'mode', args: '<mode>', hint: 'Mode for new chats', options: () => modeNames(), run: (a) => setSel('#mode', a, modeNames()) },
+  { name: 'size', args: 'quick|standard|deep', hint: 'How big a new chat may grow', options: () => ['quick', 'standard', 'deep'], run: (a) => setSel('#size', a, ['quick', 'standard', 'deep']) },
+  { name: 'plan', hint: 'Approve the director\'s plans before work starts', run: () => setSel('#indep', 'plan', ['plan']) },
+  { name: 'auto', hint: 'Let the team work without asking', run: () => setSel('#indep', 'full', ['full']) },
+  { name: 'team', hint: 'Who plays each role, on which model', run: () => openTeamPop($('#teamBtn')) },
+  { name: 'model', args: '<role> <harness> <model>', hint: 'e.g. /model director antigravity gemini-pro-orchestrator', options: (a) => argOpts(a, 'model'), run: (a) => setRole(a, 'model') },
+  { name: 'effort', args: '<role> <claude|codex> <level>', hint: 'e.g. /effort engineer codex high', options: (a) => argOpts(a, 'effort'), run: (a) => setRole(a, 'effort') },
+  { name: 'cd', args: '<folder>', hint: 'Switch workspace', options: () => S.spaces.map((w) => w.dir), run: async (a) => { if (!a) return openWorkspace(); select(null); await useSpace(a.replace(/^~(?=\/|$)/, S.home ?? '~')); } },
+  { name: 'board', hint: 'Open the board', run: () => openPanel('board') },
+  { name: 'report', hint: 'Open the report', run: () => openPanel('report') },
+  { name: 'files', hint: 'Open the files panel', run: () => openPanel('files') },
+  { name: 'harnesses', hint: 'Connect and manage accounts', run: () => openHarnesses() },
+  { name: 'copy', hint: 'Copy the director\'s last message', needsChat: true, run: (a, r) => { const m = [...(r.chat ?? [])].reverse().find((c) => c.from === 'director'); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('Copied', false)); } },
+  { name: 'help', hint: 'List the commands', run: () => openSuggest('/', true) },
+];
+function setSel(sel, v, ok) {
+  v = String(v ?? '').trim().toLowerCase();
+  if (!ok.includes(v)) return toast(`Choose one of: ${ok.join(', ')}`);
+  $(sel).value = v; $(sel).dispatchEvent(new Event('change')); schedule(); toast(`${sel === '#indep' ? (v === 'plan' ? 'Plans need your approval' : 'The team works without asking') : `${sel.slice(1)}: ${v}`}`, false);
+}
+function argOpts(a, kind) {
+  const w = a.split(/\s+/);
+  if (w.length <= 1) return ROLE_KEYS;
+  if (w.length === 2) return kind === 'effort' ? ['claude', 'codex'] : HARN_KEYS;
+  const hn = w[1];
+  if (kind === 'effort') return hn === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : [...new Set((S.models.get(hn) ?? []).flatMap((m) => m.efforts ?? []))].concat(S.models.get(hn) ? [] : ['low', 'medium', 'high', 'xhigh']);
+  loadModels(hn);
+  return (S.models.get(hn) ?? []).map((m) => m.id);
+}
+async function setRole(a, kind) {
+  const [role, hn, val] = a.split(/\s+/);
+  if (!ROLE_KEYS.includes(role) || !hn || !val) return toast(`Usage: /${kind} <role> <harness> <${kind === 'model' ? 'model' : 'level'}>`);
+  if (!S.rosterDraft) await loadRoster();
+  const rr = S.rosterDraft.roles[role];
+  rr.harnesses ??= []; rr.models ??= {}; rr.efforts ??= {};
+  if (!rr.harnesses.includes(hn) && !rr.accounts?.length) rr.harnesses = [...rr.harnesses, hn];
+  if (kind === 'model') rr.models[hn] = val; else rr.efforts[hn] = val;
+  saveTeam(); toast(`${ROLE_LABEL[role]}: ${HLABEL[hn] ?? hn} ${kind === 'model' ? 'on' : 'at'} ${val}${kind === 'effort' ? ' effort' : ''}`, false);
+}
+/** Run a /command typed in the composer. Returns true when the text was a command. */
+async function runCommand(text) {
+  const m = /^\/(\S+)\s*([\s\S]*)$/.exec(text.trim());
+  if (!m) return false;
+  const c = COMMANDS.find((x) => x.name === m[1].toLowerCase());
+  if (!c) { toast(`Unknown command /${m[1]}. Type / to see them.`); return true; }
+  const r = cur();
+  if (c.needsChat && !r) { toast(`/${c.name} needs an open chat.`); return true; }
+  await c.run(m[2].trim(), r);
+  return true;
+}
+
+/** The suggestion list above the composer, for "/" at the start and "@" anywhere. */
+const SG = { el: null, items: [], i: 0, kind: null, from: 0 };
+function closeSuggest() { SG.el?.remove(); SG.el = null; SG.items = []; SG.kind = null; }
+function caretToken() {
+  const t = $('#input'); const pos = t.selectionStart; const before = t.value.slice(0, pos);
+  if (/^\/\S*(\s[^\n]*)?$/.test(before) && !before.includes('\n')) return { kind: '/', from: 0, q: before.slice(1) };
+  const at = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (at) return { kind: '@', from: pos - at[2].length - 1, q: at[2] };
+  return null;
+}
+async function openSuggest(force, help) {
+  const tok = force === '/' ? { kind: '/', from: 0, q: help ? '' : $('#input').value.slice(1) } : caretToken();
+  if (!tok) return closeSuggest();
+  let items = [];
+  if (tok.kind === '/') {
+    const sp = tok.q.indexOf(' ');
+    if (sp < 0) {
+      const q = tok.q.toLowerCase();
+      items = COMMANDS.filter((c) => c.name.startsWith(q) || (q.length > 1 && c.hint.toLowerCase().includes(q))).sort((a, b) => b.name.startsWith(q) - a.name.startsWith(q)).map((c) => ({ label: `/${c.name}${c.args ? ` <span class="arg">${esc(c.args)}</span>` : ''}`, hint: c.hint + (c.needsChat && !cur() ? ' (open a chat first)' : ''), value: `/${c.name}${c.args ? ' ' : ''}`, run: !c.args }));
+    } else {
+      const c = COMMANDS.find((x) => x.name === tok.q.slice(0, sp).toLowerCase());
+      const arg = tok.q.slice(sp + 1); const words = arg.split(/\s+/); const last = words.at(-1).toLowerCase();
+      const arity = c?.name === 'model' || c?.name === 'effort' ? 3 : 1;
+      const opts = c?.options && words.length <= arity ? c.options(arg) : []; // stop once the arguments are complete
+      const head = `/${c?.name} ${words.slice(0, -1).map((x) => `${x} `).join('')}`;
+      items = opts.filter((o) => String(o).toLowerCase().includes(last) && String(o).toLowerCase() !== last).slice(0, 40).map((o) => ({ label: esc(o), hint: '', value: `${head}${o}`, run: false, space: true }));
+    }
+  } else {
+    const all = await paths();
+    if (caretToken()?.kind !== '@') return closeSuggest();
+    items = rankPaths(all, tok.q).map((p) => ({ label: `<span class="ic">${p.endsWith('/') ? IC.folder : ICON.file}</span>${esc(p.replace(/\/$/, '').split('/').pop())}${p.endsWith('/') ? '/' : ''}`, hint: p, value: `@${p}`, path: true, dir: p.endsWith('/') }));
+    if (!all.length) items = [{ label: 'Loading files…', hint: '', disabled: true }];
+  }
+  SG.kind = tok.kind; SG.from = tok.from; SG.items = items; SG.i = Math.min(SG.i, Math.max(0, items.length - 1));
+  if (!items.length) return closeSuggest();
+  if (!SG.el) { SG.el = h('div', 'suggest'); SG.el.setAttribute('role', 'listbox'); $('#composer').append(SG.el); }
+  SG.el.innerHTML = '';
+  SG.el.append(h('div', 'sgh', tok.kind === '/' ? 'Commands' : 'Files and folders'));
+  items.forEach((it, i) => {
+    const b = h('button', `sgi${i === SG.i ? ' on' : ''}${it.disabled ? ' dis' : ''}`, `<span class="sl">${it.label}</span><span class="sh">${esc(it.hint)}</span>`); b.type = 'button'; b.setAttribute('role', 'option');
+    b.onmousedown = (e) => { e.preventDefault(); SG.i = i; acceptSuggest(); };
+    SG.el.append(b);
+  });
+  SG.el.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+}
+function acceptSuggest() {
+  const it = SG.items[SG.i]; if (!it || it.disabled) return;
+  const t = $('#input'); const pos = t.selectionStart;
+  if (SG.kind === '/') {
+    t.value = it.space ? `${it.value} ` : it.value;
+    t.setSelectionRange(t.value.length, t.value.length);
+    if (it.run) { closeSuggest(); send(); return; }
+  } else {
+    const ins = it.dir ? it.value : `${it.value} `; // a folder keeps the list open so you can go deeper
+    t.value = t.value.slice(0, SG.from) + ins + t.value.slice(pos);
+    const c = SG.from + ins.length; t.setSelectionRange(c, c);
+  }
+  autosize(); t.focus();
+  SG.i = 0; openSuggest();
+}
+
 // ---------- wiring ----------
 async function send() {
   const input = $('#input'); const text = input.value.trim(); if (!text) return;
+  closeSuggest();
+  if (text.startsWith('/') && !text.startsWith('//')) { input.value = ''; autosize(); await runCommand(text); return; }
   const r = cur(); $('#send').disabled = true;
   try {
     if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value }); select(j.runId); }
@@ -902,19 +1066,30 @@ async function send() {
 function autosize() { const t = $('#input'); if (!t.value) { t.style.height = ''; return; } t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`; }
 
 $('#composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
-$('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
-$('#input').addEventListener('input', autosize);
+$('#input').addEventListener('keydown', (e) => {
+  if (SG.el && SG.items.length) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); SG.i = (SG.i + (e.key === 'ArrowDown' ? 1 : -1) + SG.items.length) % SG.items.length; openSuggest(); return; }
+    // Tab picks the highlighted suggestion; Enter picks it too, unless the text already is that suggestion (then it sends)
+    const pick = SG.items[SG.i];
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing && pick && !pick.disabled && pick.value.trim() !== $('#input').value.trim())) { e.preventDefault(); acceptSuggest(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); closeSuggest(); return; }
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+$('#input').addEventListener('input', () => { autosize(); SG.i = 0; openSuggest(); });
+$('#input').addEventListener('click', () => openSuggest());
+$('#input').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('#input')) closeSuggest(); }, 120));
 $('#wsBtn').onclick = wsMenu;
 $('#teamBtn').onclick = (e) => openTeamPop(e.currentTarget);
 $('#attachBtn').innerHTML = IC.at;
-$('#attachBtn').onclick = (e) => openFilePick(e.currentTarget);
+$('#attachBtn').onclick = () => { const t = $('#input'); const p = t.selectionStart ?? t.value.length; const pre = t.value.slice(0, p); const ins = `${pre && !/\s$/.test(pre) ? ' ' : ''}@`; t.value = pre + ins + t.value.slice(p); t.focus(); t.setSelectionRange(p + ins.length, p + ins.length); SG.i = 0; openSuggest(); };
 $('#newChat').onclick = () => newChat();
 $('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org.filesShut', S.filesShut); document.body.classList.toggle('files-shut', S.filesShut); };
 document.body.classList.toggle('files-shut', S.filesShut);
 for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
 $('#newChat').innerHTML = IC.plus; $('#filesUp').innerHTML = IC.refresh; $('#closePanel').innerHTML = IC.x; $('#filesFold .car').innerHTML = IC.chev;
 $('#stopBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); };
-$('#filesUp').onclick = () => { S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
+$('#filesUp').onclick = () => { pathIdx = null; S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
 $('#classicLink').href = `/classic?t=${encodeURIComponent(token)}`;
 $('#harnessBtn').onclick = () => openHarnesses();
 $('#closePanel').onclick = closePanel;

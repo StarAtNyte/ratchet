@@ -677,3 +677,19 @@ input.ren { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--
 .chatmenu .mi.danger { color: #e5848a; }
 .chatmenu .mi.danger.arm { background: rgb(229 132 138 / 0.12); }
 #chatTitle { cursor: text; }
+
+/* composer suggestions: / commands and @ paths */
+.composer { position: relative; }
+.suggest { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); max-height: 300px; overflow: auto; z-index: 40; background: var(--panel); border-radius: 10px; padding: 4px; box-shadow: 0 0 0 1px var(--line-2), 0 14px 40px rgb(0 0 0 / 0.5); animation: pop 120ms var(--ease); }
+.suggest .sgh { font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); padding: 6px 10px 4px; }
+.sgi { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); align-items: center; gap: 14px; width: 100%; text-align: left; padding: 6px 10px; border-radius: 7px; font-size: 13px; color: var(--text-2); }
+.sgi .sl { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--text); font-family: var(--mono); font-size: 12.5px; }
+.sgi .sl .arg { color: var(--text-3); }
+.sgi .sl .ic { display: inline-grid; color: var(--text-3); } .sgi .sl .ic svg { width: 14px; height: 14px; }
+.sgi .sh { color: var(--text-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.sgi.on, .sgi:hover { background: var(--hover); }
+.sgi.dis { opacity: 0.6; pointer-events: none; }
+.suggest .sgi { border: 0; box-shadow: none; background: transparent; height: auto; min-height: 0; margin: 0; }
+.suggest .sgi.on, .suggest .sgi:hover { background: var(--hover); }
+.suggest .sgh { text-align: left; }
+.suggest { text-align: left; }

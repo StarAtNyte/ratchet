@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Organisation mode
+- Composer commands: type / for a list (/new, /clear, /rename, /pin, /unpin, /delete, /stop, /mode, /size, /plan, /auto, /team, /model <role> <harness> <model>, /effort <role> <harness> <level>, /cd, /board, /report, /files, /harnesses, /copy, /help), with completion for their arguments, including the models each harness offers. Type @ anywhere for workspace files and folders; picking a folder keeps the list open so you can go deeper.
 - Chats can be renamed (double-click the name or the chat title), pinned to the top, duplicated, have their goal copied, be stopped and deleted, from a ⋯ menu on each row or a right-click. Names and pins are kept in the run's meta.json; deleting removes the run's folder under .ratchet/runs.
 - The director reads every message first, with a short prompt: conversation of any kind (greetings, reactions, questions about the workspace or the team) is answered directly, and only work goes on to planning and the team.
 - Effort levels per role: Claude (`--effort`) and Codex (reasoning effort, with the levels each model supports) can be set next to the model in the Team editor or from the chat. Antigravity's effort is part of its model name.
