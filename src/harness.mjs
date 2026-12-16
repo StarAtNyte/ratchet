@@ -58,10 +58,10 @@ function lineSplitter(onLine) {
  * onLog({kind:'text'|'tool'|'err'|'sys', text})
  */
 export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal }) {
-  if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model });
+  if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model, effort: account?.effort });
   if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin, model: account?.model });
   const cmd = account?.bin || 'claude';
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', ...(account?.model ? ['--model', account.model] : []),
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', ...(account?.model ? ['--model', account.model] : []), ...(account?.effort ? ['--effort', account.effort] : []),
     ...(mode === 'yolo' ? ['--dangerously-skip-permissions'] : ['--permission-mode', 'acceptEdits', '--allowedTools', 'Read Write Edit Glob Grep WebSearch WebFetch Bash Task'])];
 
   return new Promise((resolve) => {
@@ -166,13 +166,13 @@ function runText(name, { env, cwd, prompt, mode, onLog, signal, bin, model }) {
 }
 
 /** Codex via the official SDK (same engine Evidra uses). One thread per call. */
-async function runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model }) {
+async function runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model, effort }) {
   let final = ''; let errText = ''; let failed = false; let usage = null;
   try {
     const { Codex } = await import('@openai/codex-sdk');
     const codex = new Codex({ env: Object.fromEntries(Object.entries(mergeEnv(env)).filter(([, v]) => v != null)) });
     const thread = codex.startThread({
-      ...(model ? { model } : {}), workingDirectory: cwd, skipGitRepoCheck: true, approvalPolicy: 'never', networkAccessEnabled: true,
+      ...(model ? { model } : {}), ...(effort ? { modelReasoningEffort: effort } : {}), workingDirectory: cwd, skipGitRepoCheck: true, approvalPolicy: 'never', networkAccessEnabled: true,
       sandboxMode: mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
     });
     const { events } = await thread.runStreamed(prompt, { signal });

@@ -659,3 +659,6 @@ details.adv > summary { font-size: 12.5px; color: var(--text-2); padding: 6px 0;
 .filepop input { width: 100%; padding: 7px 10px; font-size: 13px; background: var(--raised); border: 0; border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line); outline: none; margin-bottom: 6px; }
 .filepop .flist { max-height: 320px; overflow: auto; }
 .filepop .mi { grid-template-columns: 18px minmax(0, auto) minmax(0, 1fr); }
+
+.msel select.eff { max-width: 130px; }
+.mrow { flex-direction: column; align-items: flex-start; }

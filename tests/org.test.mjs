@@ -108,6 +108,7 @@ test('a conversational message is answered directly: no plan, no workstreams, no
   const { swarm, org, events } = setup();
   const run = org.start({ goal: 'hi' });
   await until(() => run.status !== 'running');
+  assert.ok(!events.some((e) => e.kind === 'agent.start' && e.runId === run.id), 'a greeting starts no agent at all');
   assert.equal(run.status, 'done');
   assert.equal(run.org.streams.length, 0, 'no workstreams for a greeting');
   assert.equal(run.org.cycle, 0, 'no cycle used');
@@ -146,5 +147,18 @@ test('team changes asked for in chat apply to new agents, with per-harness model
   assert.equal(org.currentRoster().roles.director.models.antigravity, 'gemini-pro-orchestrator', 'saved for later chats too');
   assert.ok(!org.applyTeam(run, { nobody: { harnesses: ['x'] } }), 'unknown roles change nothing');
   assert.equal(normalizeRoster({ roles: { engineer: { models: { codex: 'bad model; rm -rf' } } } }).roles.engineer.models.codex, undefined, 'model names are validated');
+  assert.ok(org.applyTeam(run, { engineer: { efforts: { codex: 'high', claude: 'xhigh' } } }));
+  assert.deepEqual(run.org.roster.roles.engineer.efforts, { codex: 'high', claude: 'xhigh' });
+  assert.equal(normalizeRoster({ roles: { engineer: { efforts: { codex: 'turbo' } } } }).roles.engineer.efforts.codex, undefined, 'unknown effort levels are dropped');
   org.swarm.stop(run.id);
+});
+
+test('a short question goes to the quick desk agent, not the planner', async () => {
+  const { org, events } = setup();
+  const run = org.start({ goal: 'what is this workspace?' });
+  await until(() => run.status !== 'running');
+  const started = events.filter((e) => e.kind === 'agent.start' && e.runId === run.id).map((e) => e.id);
+  assert.deepEqual(started.map((id) => id.replace(/\d+$/, '')), ['desk']);
+  assert.match(run.org.chat.at(-1).text, /softmax kernel/);
+  assert.equal(run.org.streams.length, 0);
 });

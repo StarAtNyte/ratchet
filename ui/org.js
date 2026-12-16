@@ -546,7 +546,7 @@ function roleEditor(box) {
   if (!fams.length) { box.append(h('div', 'empty', 'No accounts connected yet. Use Harnesses in the top bar.')); return; }
   for (const role of ROLE_ORDER) {
     const rr = R.roles[role];
-    rr.harnesses ??= []; rr.models ??= {};
+    rr.harnesses ??= []; rr.models ??= {}; rr.efforts ??= {};
     const row = h('div', 'rrow');
     row.append(h('div', 'rl', `<b>${ROLE_LABEL[role]}</b><small>${ROLE_NOTE[role]}</small>`));
     const right = h('div', 'rr');
@@ -576,8 +576,22 @@ function roleEditor(box) {
         if (cur && !opts.some(([id]) => id === cur)) opts.push([cur, cur]);
         for (const [id, label] of opts) { const o = h('option', '', esc(label)); o.value = id; if (id === cur) o.selected = true; sel.append(o); }
         if (list === null) { const o = h('option', '', 'loading…'); o.disabled = true; sel.append(o); }
-        sel.onchange = () => { if (sel.value) rr.models[hn] = sel.value; else delete rr.models[hn]; saveTeam(); };
-        l.append(sel); ms.append(l);
+        sel.onchange = () => { if (sel.value) rr.models[hn] = sel.value; else delete rr.models[hn]; saveTeam(); S.pop?.render?.(); schedule(); };
+        l.append(sel);
+        // effort: Claude takes --effort, Codex a reasoning effort; agy puts it in the model name
+        if (hn === 'claude' || hn === 'codex') {
+          const m = (list ?? []).find((x) => x.id === cur);
+          const levels = m ? m.efforts ?? [] : hn === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : [...new Set((list ?? []).flatMap((x) => x.efforts ?? []))];
+          if (levels.length) {
+            const es = h('select', 'eff'); es.title = 'Reasoning effort';
+            const ce = rr.efforts[hn] ?? '';
+            for (const [id, label] of [['', 'default effort'], ...levels.map((e) => [e, `${e} effort`])]) { const o = h('option', '', esc(label)); o.value = id; if (id === ce) o.selected = true; es.append(o); }
+            if (ce && !levels.includes(ce)) { const o = h('option', '', `${esc(ce)} effort`); o.value = ce; o.selected = true; es.append(o); }
+            es.onchange = () => { if (es.value) rr.efforts[hn] = es.value; else delete rr.efforts[hn]; saveTeam(); };
+            l.append(es);
+          }
+        }
+        ms.append(l);
       }
       right.append(ms);
     }

@@ -4,6 +4,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const CLAUDE = [
   ['opus', 'Opus (latest)'], ['sonnet', 'Sonnet (latest)'], ['haiku', 'Haiku (latest)'],
   ['claude-fable-5-2', 'Claude Fable 5.2'], ['claude-opus-5-5', 'Claude Opus 5.5'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5'], ['claude-haiku-5-5', 'Claude Haiku 5.5'],
@@ -25,16 +26,16 @@ function cli(bin, args, timeoutMs = 20000) {
 
 /** [{id, label}] for a harness; `accounts` gives config folders and binaries to read from. */
 export async function listModels(harness, accounts = [], { mock = false } = {}) {
-  if (harness === 'claude') return CLAUDE.map(([id, label]) => ({ id, label }));
-  if (mock) return { codex: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' }], antigravity: [{ id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' }], opencode: [{ id: 'opencode/big-pickle', label: 'opencode/big-pickle' }] }[harness] ?? [];
+  if (harness === 'claude') return CLAUDE.map(([id, label]) => ({ id, label, efforts: id === 'haiku' || id.includes('haiku') ? [] : CLAUDE_EFFORTS }));
+  if (mock) return { codex: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh'] }], antigravity: [{ id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' }], opencode: [{ id: 'opencode/big-pickle', label: 'opencode/big-pickle' }] }[harness] ?? [];
   const hit = cache.get(harness);
   if (hit && Date.now() - hit.t < TTL) return hit.models;
   const seen = new Map();
-  const add = (id, label) => { if (id && /^[\w.:/#-]{1,128}$/.test(id) && !seen.has(id)) seen.set(id, { id, label: label || id }); };
+  const add = (id, label, efforts = []) => { if (id && /^[\w.:/#-]{1,128}$/.test(id) && !seen.has(id)) seen.set(id, { id, label: label || id, efforts }); };
   const mine = accounts.filter((a) => a.harness === harness);
   if (harness === 'codex') {
     for (const dir of new Set([join(homedir(), '.codex'), ...mine.map((a) => a.configDir).filter(Boolean)])) {
-      try { for (const m of JSON.parse(readFileSync(join(dir, 'models_cache.json'), 'utf8')).models ?? []) add(m.slug, m.display_name); } catch { /* no cache in this home */ }
+      try { for (const m of JSON.parse(readFileSync(join(dir, 'models_cache.json'), 'utf8')).models ?? []) add(m.slug, m.display_name, (m.supported_reasoning_levels ?? []).map((x) => x.effort).filter(Boolean)); } catch { /* no cache in this home */ }
       try { for (const m of readFileSync(join(dir, 'config.toml'), 'utf8').matchAll(/^model\s*=\s*"([^"]+)"/gm)) add(m[1]); } catch { /* no config */ }
     }
   } else if (harness === 'antigravity') {
