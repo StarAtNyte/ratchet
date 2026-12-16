@@ -36,17 +36,35 @@ export class Swarm {
   }
 
   /** Pick the best account for a harness preference, waiting for slots / resets. */
-  async acquire(pref, signal, onWait, pin = null, exclude = new Set(), strict = false, allow = null) {
+  async acquire(pref, signal, onWait, pin = null, exclude = new Set(), strict = false, allow = null, opts = {}) {
     let announced = false;
+    let scope = allow;
     for (;;) {
       if (signal.aborted) throw new Error('aborted');
-      // allow: a role restricted to a set of accounts (org roster) only ever sees those
-      const all = this.pool.list().filter((a) => !allow || allow.includes(a.id));
+      // allow: a role restricted to a set of accounts (org roster) sees only those, unless they have all run out (spill)
+      const all = this.pool.list().filter((a) => !scope || scope.includes(a.id));
+      if (scope && opts.spill && !pin) {
+        const now = Date.now();
+        const ready = (a) => a.enabled !== false && a.authed !== false && !exclude.has(a.id) && (this.pool.refresh(a), a.limitedUntil <= now);
+        const fits = (a) => !strict || !opts.avoid || a.harness !== opts.avoid;
+        if (!all.some((a) => ready(a) && fits(a))) {
+          const others = this.pool.list().filter((a) => !scope.includes(a.id) && ready(a) && fits(a));
+          if (others.length) {
+            const out = [...new Set(all.map((a) => a.harness))].join(', ') || 'its accounts';
+            opts.onSpill?.(out, [...new Set(others.map((a) => a.harness))]);
+            onWait(`${out} out of quota or unavailable; continuing on ${[...new Set(others.map((a) => a.harness))].join(', ')}`);
+            scope = null;
+            if (strict && opts.avoid) { strict = false; pref = 'any'; exclude = new Set([...exclude, ...this.pool.list().filter((a) => a.harness === opts.avoid).map((a) => a.id)]); }
+            continue;
+          }
+        }
+      }
       all.forEach((a) => this.pool.refresh(a));
       // signed-out accounts and accounts that already failed this agent are skipped
       const eligible = all.filter((a) => a.enabled !== false && (pin ? a.id === pin : a.authed !== false && !exclude.has(a.id)));
       if (pin && all.some((a) => a.id === pin && a.enabled === false)) throw new Error(`account ${pin} is not in use`);
       if (!pin && !eligible.length) throw new Error('no other signed-in account left to try');
+      if (strict && opts.avoid && pref && pref !== 'any' && !eligible.some((a) => a.harness === pref && a.limitedUntil <= Date.now()) && eligible.some((a) => a.harness !== opts.avoid && a.limitedUntil <= Date.now())) pref = eligible.find((a) => a.harness !== opts.avoid && a.limitedUntil <= Date.now()).harness;
       if (strict && pref && pref !== 'any' && !eligible.some((a) => a.harness === pref)) throw new Error(`no eligible ${pref} account for independent verification`);
       const usable = eligible.filter((a) => a.limitedUntil <= Date.now());
       if (pin && !all.some((a) => a.id === pin)) throw new Error(`account ${pin} not found`);
@@ -119,7 +137,10 @@ export class Swarm {
 
     for (let attempt = 0; attempt < 6; attempt++) {
       let acct;
-      try { acct = await this.acquire(avoid ? this.other(avoid, spec.allow) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify' || spec.strict === true, spec.allow ?? null); }
+      try {
+        acct = await this.acquire(avoid ? this.other(avoid, spec.allow) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify' || spec.strict === true, spec.allow ?? null,
+          { spill: spec.spill === true, avoid: spec.avoidHarness ?? null, onSpill: (from, to) => spec.onSpill?.(from, to) });
+      }
       catch (e) { return this.finish(run, rec, { ok: false, text: '', error: e.message }); }
       rec.harness = acct.harness; rec.account = acct.id;
       acct.task = `${spec.role}: ${spec.title}`;
@@ -148,7 +169,7 @@ export class Swarm {
       acct.failed++;
       if (res.limited) {
         this.pool.markLimited(acct, res.resetAt);
-        log('err', `${acct.id} hit its limit (resets ${new Date(res.resetAt).toLocaleString()}); moved to Not using and retrying elsewhere`);
+        log('err', `${acct.id} hit its limit (resets ${new Date(res.resetAt).toLocaleString()}); retrying on another account, and it comes back when the limit resets`);
         this.emit({ kind: 'agent.failover', runId: run.id, agentId: id, from: acct.id });
         avoid = null;
         continue;

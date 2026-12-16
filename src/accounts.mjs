@@ -186,8 +186,8 @@ export class AccountPool {
     this.syncRegistry();
     const account = this.get(a.id);
     if (!account) return;
+    // a limited account stays in use: it is skipped until its reset time and comes back by itself
     account.limitedUntil = Math.max(account.limitedUntil || 0, resetAt);
-    account.enabled = false;
     account.status = 'limited';
     this.save();
     this.publish(account);

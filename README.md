@@ -190,7 +190,7 @@ Custom harness:
 { "aider": { "cmd": "aider", "args": ["--message", "{prompt}", "--yes"], "yoloArgs": [], "envKey": "AIDER_HOME" } }
 ```
 
-**Failover.** If a run fails with a usage or rate limit, the account is marked limited until its parsed reset time (30 minutes if none can be parsed) and the task is retried on another account. Other failures retry on a different harness. If every account is limited, the task waits.
+**Failover.** If a run fails with a usage or rate limit, the account is marked limited until its parsed reset time (30 minutes if none can be parsed) and the task is retried on another account; the account comes back by itself once the limit resets. Other failures retry on a different harness. In organisation mode, when every account a role may use is limited, signed out or failing (for example all Antigravity accounts while it is the director), that role's work continues on the other harnesses, spread over their free accounts, and the chat says so once. Reviewers still never review their own model family's work. Only when every account on the machine is limited does work wait.
 
 **Terms of service.** Running several paid subscriptions side by side may conflict with a provider's terms on circumventing usage limits. Check each provider's terms; that call is yours.
 

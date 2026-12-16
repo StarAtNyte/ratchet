@@ -149,6 +149,17 @@ export class Org {
     return true;
   }
 
+  /** Tell the user, once per role and harness, that work moved off a harness that ran out. */
+  spilled(run, role, from, to) {
+    const O = run.org; O.spills ??= new Set();
+    const key = `${role}|${from}`;
+    if (O.spills.has(key)) return;
+    O.spills.add(key);
+    const text = `${from} is out of quota or unavailable, so ${ROLES[role].label.toLowerCase()} work continues on ${to.join(' and ')} until it resets.`;
+    this.msg(run, { from: 'system', to: role, kind: 'note', text });
+    this.chat(run, 'director', text, { note: true });
+  }
+
   /** Who is on the team, for prompts: role -> accounts (harness). */
   teamText(roster) {
     const accts = this.swarm.pool.list().filter((a) => a.enabled !== false);
@@ -210,6 +221,9 @@ export class Org {
     const base = { ...spec, role, pref, strict, prompt: `${spec.prompt}${sub}` };
     const allowIds = r.accounts.length || r.harnesses?.length ? this.eligible(r, this.swarm.pool.list()).map((a) => a.id) : null;
     base.models = r.models; base.efforts = r.efforts;
+    // when the role's own harnesses run out of quota, the work continues on the others (and the user is told once)
+    base.spill = true;
+    base.onSpill = (from, to) => this.spilled(run, role, from, to);
     let res = allowIds?.length ? await this.swarm.agent(run, { ...base, allow: allowIds }) : { ok: false, error: 'no eligible account for this role' };
     if (!allowIds) res = await this.swarm.agent(run, { ...base, allow: null });
     if (!res.ok && allowIds && /no other signed-in account|not found|not in use|no accounts registered|no eligible/.test(res.error ?? '') && !run.abort.signal.aborted) {

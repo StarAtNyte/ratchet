@@ -205,3 +205,16 @@ test('chats can be renamed, pinned and deleted; names and pins survive a restart
   assert.ok(events.some((e) => e.kind === 'run.remove' && e.runId === run.id));
   assert.throws(() => swarm.remove(run.id), /No such chat/);
 });
+
+test('when a role\'s harness runs out of quota, its work continues on the others and you are told', async () => {
+  const { org, pool, events } = setup();
+  for (const a of pool.list().filter((x) => x.harness === 'antigravity')) pool.markLimited(a, Date.now() + 3600_000);
+  assert.ok(pool.list().filter((x) => x.harness === 'antigravity').every((a) => a.enabled !== false), 'a limited account stays in use and comes back after its reset');
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => events.some((e) => e.kind === 'agent.assign' && e.runId === run.id && /^plan/.test(e.agentId)), 30000);
+  const dir = events.filter((e) => e.kind === 'agent.assign' && e.runId === run.id && /^(desk|plan)/.test(e.agentId));
+  assert.ok(dir.length && dir.every((e) => e.harness !== 'antigravity'), 'the director ran on another harness');
+  assert.ok(run.org.chat.some((c) => c.from === 'director' && /antigravity is out of quota/.test(c.text)), 'the user is told once');
+  assert.equal(run.org.chat.filter((c) => /antigravity is out of quota/.test(c.text) && /director/.test(c.text)).length, 1);
+  org.swarm.stop(run.id);
+});
