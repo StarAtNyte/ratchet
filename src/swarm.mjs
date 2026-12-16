@@ -1,5 +1,5 @@
-import { join, isAbsolute, resolve } from 'node:path';
-import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync } from 'node:fs';
+import { join, isAbsolute, resolve, dirname } from 'node:path';
+import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { runCli } from './harness.mjs';
 import { runMock } from './mock.mjs';
 import { modeRules } from './modes.mjs';
@@ -241,11 +241,54 @@ export class Swarm {
       for (const e of events) if (e.kind === 'claims') for (const c of e.claims) { const i = claims.findIndex((x) => x.id === c.id); if (i >= 0) claims[i] = c; else claims.push(c); }
       const run = { id, task: start.task, kind: meta.kind ?? 'research', mode: meta.mode ?? 'research', root, agents: new Map(), claims, abort: new AbortController(), status: ended ? ended.status : 'interrupted', report, cache: new Map(), results: {}, restored: true };
       for (const e of events) if (e.kind === 'agent.start') run.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent });
+      if (meta.title) run.title = meta.title;
+      if (meta.pinned) run.pinned = true;
       this.runs.set(id, run);
       for (const e of events) this.emitRaw({ ...e, runId: id, restored: true });
+      if (meta.title || meta.pinned) this.emitRaw({ kind: 'run.meta', runId: id, title: meta.title ?? null, pinned: !!meta.pinned, restored: true });
       if (!ended) this.emitRaw({ kind: 'run.end', runId: id, status: 'interrupted', note: `Ratchet stopped mid-run. Type: resume ${id}` });
     }
     return n;
+  }
+
+  /** The folder of a run in the current workspace, loaded or not. */
+  runRoot(id) {
+    const live = this.runs.get(id)?.root;
+    if (live) return live;
+    const base = join(this.settings.dir, '.ratchet', 'runs');
+    let folders = [];
+    try { folders = readdirSync(base); } catch { return null; }
+    for (const f of folders) {
+      try { if (JSON.parse(readFileSync(join(base, f, 'meta.json'), 'utf8')).id === id) return join(base, f); } catch { /* not a run */ }
+    }
+    return null;
+  }
+
+  /** Change a chat's saved details (title, pinned). */
+  updateMeta(id, patch) {
+    const root = this.runRoot(id);
+    if (!root) throw new Error('No such chat in this workspace.');
+    const f = join(root, 'meta.json');
+    const meta = { ...JSON.parse(readFileSync(f, 'utf8')), ...patch };
+    for (const k of Object.keys(patch)) if (patch[k] == null) delete meta[k];
+    writeFileSync(f, JSON.stringify(meta));
+    const run = this.runs.get(id);
+    if (run) Object.assign(run, { title: meta.title ?? null, pinned: !!meta.pinned });
+    this.emitRaw({ kind: 'run.meta', runId: id, title: meta.title ?? null, pinned: !!meta.pinned });
+    return meta;
+  }
+
+  /** Delete a chat: stop it if it is running, then remove its folder (only ever inside .ratchet/runs). */
+  remove(id) {
+    const root = this.runRoot(id);
+    if (!root) throw new Error('No such chat in this workspace.');
+    const base = resolve(this.settings.dir, '.ratchet', 'runs');
+    if (dirname(resolve(root)) !== base) throw new Error('Refusing to delete a folder outside .ratchet/runs.');
+    const run = this.runs.get(id);
+    if (run?.status === 'running') this.stop(id);
+    this.runs.delete(id);
+    rmSync(root, { recursive: true, force: true });
+    this.emitRaw({ kind: 'run.remove', runId: id });
   }
 
   /** Re-run an interrupted or failed run; agents that already succeeded are restored from disk, not re-run. */

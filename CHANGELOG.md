@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Organisation mode
+- Chats can be renamed (double-click the name or the chat title), pinned to the top, duplicated, have their goal copied, be stopped and deleted, from a ⋯ menu on each row or a right-click. Names and pins are kept in the run's meta.json; deleting removes the run's folder under .ratchet/runs.
 - The director reads every message first, with a short prompt: conversation of any kind (greetings, reactions, questions about the workspace or the team) is answered directly, and only work goes on to planning and the team.
 - Effort levels per role: Claude (`--effort`) and Codex (reasoning effort, with the levels each model supports) can be set next to the model in the Team editor or from the chat. Antigravity's effort is part of its model name.
 - Conversation is answered directly: a greeting or a question about the workspace gets a reply from the director, with no plan, no workstreams and no cycle used. Only requests that need work start the team.

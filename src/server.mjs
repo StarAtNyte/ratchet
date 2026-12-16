@@ -240,7 +240,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         try { folders = readdirSync(root).sort().slice(-RESTORE_LIMIT); } catch { return []; }
         const out = [];
         for (const f of folders) {
-          try { const m = JSON.parse(readFileSync(join(root, f, 'meta.json'), 'utf8')); if (m.kind === 'org') out.push({ id: m.id, task: String(m.task ?? '').slice(0, 300), t: m.started ?? 0 }); } catch { /* not a run */ }
+          try { const m = JSON.parse(readFileSync(join(root, f, 'meta.json'), 'utf8')); if (m.kind === 'org') out.push({ id: m.id, task: String(m.task ?? '').slice(0, 300), title: m.title ? String(m.title).slice(0, 200) : null, pinned: !!m.pinned, t: m.started ?? 0 }); } catch { /* not a run */ }
         }
         return out.reverse();
       };
@@ -348,6 +348,12 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         if (op === '/api/org/approve') { org.approve(runId, { ok: !!j.ok, note: String(j.note ?? '').slice(0, 10000) }); return void res.writeHead(204).end(); }
         if (op === '/api/org/ticket') { org.override(runId, String(j.ticket ?? ''), String(j.action ?? ''), String(j.note ?? '').slice(0, 4000)); return void res.writeHead(204).end(); }
         if (op === '/api/org/stop') { swarm.stop(runId); return void res.writeHead(204).end(); }
+        if (op === '/api/org/chat') {
+          if (j.action === 'delete') { swarm.remove(runId); return void res.writeHead(204).end(); }
+          if (j.action === 'rename') { const title = String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200); swarm.updateMeta(runId, { title: title || null }); return void res.writeHead(204).end(); }
+          if (j.action === 'pin') { swarm.updateMeta(runId, { pinned: j.pinned ? true : null }); return void res.writeHead(204).end(); }
+          return json(res, 400, { error: 'Unknown chat action.' });
+        }
         return void res.writeHead(404).end();
       } catch (e) { return json(res, e.status ?? 400, { error: e.message }); }
     }

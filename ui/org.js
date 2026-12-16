@@ -41,6 +41,8 @@ function onEvent(e) {
       S.settings = e.settings ?? {}; S.modes = e.modes ?? [];
       if (S.hellos === 1) setTimeout(firstRunSetup, 1200); // after the account list has arrived
       fillModes(); loadSpaces(); break;
+    case 'run.meta': { const r = run(e.runId); r.title = e.title ?? null; r.pinned = !!e.pinned; const c = S.spaces.flatMap((w) => w.chats).find((x) => x.id === e.runId); if (c) { c.title = e.title ?? null; c.pinned = !!e.pinned; } break; }
+    case 'run.remove': { S.runs.delete(e.runId); for (const w of S.spaces) w.chats = w.chats.filter((x) => x.id !== e.runId); if (S.current === e.runId) select(null); break; }
     case 'run.start': { const r = run(e.runId); Object.assign(r, { task: e.task, mode: e.mode ?? r.mode, status: 'running', t: e.t ?? r.t, dir: e.dir ?? dirOf(e.root) ?? r.dir }); break; }
     case 'run.end': { const r = run(e.runId); r.status = e.status; r.endNote = e.note; r.t1 = e.t ?? Date.now(); if (r.approval) r.approval = null; break; }
     case 'org.start': { const r = run(e.runId); Object.assign(r, { org: true, kind: 'org', goal: e.goal, mode: e.mode, independence: e.independence }); if (!e.restored) loadSpaces(); break; }
@@ -164,9 +166,9 @@ async function loadSpaces() {
 }
 function chatsOf(dir) {
   const byId = new Map();
-  for (const c of S.spaces.find((w) => w.dir === dir)?.chats ?? []) byId.set(c.id, { id: c.id, title: c.task, t: c.t, status: null });
-  for (const r of S.runs.values()) if (r.org && r.dir === dir) byId.set(r.id, { id: r.id, title: r.goal ?? r.task, t: r.t, status: r.approval ? 'waiting' : r.status });
-  return [...byId.values()].sort((a, b) => b.t - a.t);
+  for (const c of S.spaces.find((w) => w.dir === dir)?.chats ?? []) byId.set(c.id, { id: c.id, title: c.title || c.task, goal: c.task, named: !!c.title, pinned: !!c.pinned, t: c.t, status: null });
+  for (const r of S.runs.values()) if (r.org && r.dir === dir) { const old = byId.get(r.id); byId.set(r.id, { id: r.id, title: r.title || old?.title || r.goal || r.task, goal: r.goal ?? r.task, named: !!(r.title || old?.named), pinned: r.pinned ?? old?.pinned ?? false, t: r.t, status: r.approval ? 'waiting' : r.status }); }
+  return [...byId.values()].sort((a, b) => (b.pinned - a.pinned) || b.t - a.t);
 }
 async function useSpace(dir) {
   if (dir === S.settings.dir) return true;
@@ -188,6 +190,11 @@ const IC = {
   report: I('<path d="M4 1.8h5.2L12.5 5v8.2c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V2.8c0-.6.4-1 1-1z"/><path d="M9 1.8V5h3.5M5.5 8.5h5M5.5 11h3.5"/>'),
   plug: I('<path d="M5.5 1.8v3M10.5 1.8v3M4 4.8h8v2.5a4 4 0 01-8 0V4.8zM8 11.3v3"/>'),
   classic: I('<path d="M2 4h12M2 8h12M2 12h7"/>'),
+  more: I('<circle cx="3.5" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r=".9" fill="currentColor" stroke="none"/>'),
+  pen: I('<path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z"/>'),
+  pin: I('<path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5"/>'),
+  dup: I('<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M9.25 7.5v4M7.25 9.5h4"/><path d="M11 5V3.5c0-.6-.4-1-1-1H3.5c-.6 0-1 .4-1 1V10c0 .6.4 1 1 1H5"/>'),
+  trash: I('<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/>'),
   copy: I('<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5c0-.6-.4-1-1-1H3.5c-.6 0-1 .4-1 1V10c0 .6.4 1 1 1H5"/>'),
   refresh: I('<path d="M13 8a5 5 0 11-1.5-3.6M13 2.5v3h-3"/>'),
   folder: I('<path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"/>'),
@@ -275,15 +282,67 @@ function treeNode(key, open, headHtml, onHead, kids, cls = '') {
 }
 /** The chat list of the current workspace; each chat opens into its swarm: workstreams, tickets, live agents. */
 function renderChatTree() {
-  const box = $('#chatTree'); box.innerHTML = '';
+  const box = $('#chatTree');
+  if (box.querySelector('input.ren')) return; // keep a rename in progress; the tree redraws when it ends
+  box.innerHTML = '';
   const chats = chatsOf(S.settings.dir);
   if (!chats.length) { box.append(h('div', 'empty', 'No chats in this workspace yet.')); return; }
   for (const c of chats) {
     const r = S.runs.get(c.id);
     const on = c.id === S.current;
     const live = c.status === 'running';
-    box.append(treeNode(`c:${c.id}`, isOpen(`c:${c.id}`, on || live), `${glyph(c.status ?? 'idle', true)}<span class="t">${esc(String(c.title).split('\n')[0])}</span><span class="n">${live ? '' : ago(c.t)}</span>`, () => select(c.id), r?.org ? (k) => swarmKids(r, k) : null, `chat${on ? ' on' : ''}`));
+    const node = treeNode(`c:${c.id}`, isOpen(`c:${c.id}`, on || live), `${glyph(c.status ?? 'idle', true)}${c.pinned ? `<span class="pinned" title="Pinned">${IC.pin}</span>` : ''}<span class="t">${esc(String(c.title).split('\n')[0])}</span><span class="n">${live ? '' : ago(c.t)}</span>`, () => select(c.id), r?.org ? (k) => swarmKids(r, k) : null, `chat${on ? ' on' : ''}`);
+    const head = node.querySelector('.nrow');
+    head.title = String(c.goal ?? c.title).slice(0, 400);
+    head.querySelector('.nmain').ondblclick = (e) => { e.preventDefault(); renameChat(c, head); };
+    head.oncontextmenu = (e) => { e.preventDefault(); chatMenu(c, head, e); };
+    const mb = h('button', 'nmore', IC.more); mb.type = 'button'; mb.title = 'Chat options'; mb.setAttribute('aria-label', 'Chat options');
+    mb.onclick = (e) => { e.stopPropagation(); chatMenu(c, head); };
+    head.append(mb);
+    if (S.renaming === c.id) queueMicrotask(() => renameChat(c, head));
+    box.append(node);
   }
+}
+async function chatAct(id, body) { try { await call('POST', '/api/org/chat', { runId: id, ...body }); return true; } catch (e) { toast(e.message); return false; } }
+function renameChat(c, head) {
+  const main = head.querySelector('.nmain .t'); if (!main || head.querySelector('input.ren')) return;
+  S.renaming = null;
+  const inp = h('input', 'ren'); inp.value = String(c.title).split('\n')[0]; inp.spellcheck = false; inp.maxLength = 200;
+  main.replaceWith(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; done = true;
+    const v = inp.value.trim();
+    const label = h('span', 't', esc(save && v ? v : String(c.title).split('\n')[0]));
+    inp.replaceWith(label); // the tree only redraws once no rename box is open
+    if (save && v !== String(c.title).split('\n')[0]) await chatAct(c.id, { action: 'rename', title: v === String(c.goal).split('\n')[0] ? '' : v });
+    schedule();
+  };
+  inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); };
+  inp.onclick = (e) => e.stopPropagation();
+  inp.onblur = () => finish(true);
+}
+function chatMenu(c, head, at) {
+  $('.menu')?.remove();
+  const m = h('div', 'menu chatmenu'); m.setAttribute('role', 'menu');
+  const item = (ic, label, fn, cls = '') => { const b = h('button', `mi ${cls}`, `<span class="ic">${ic}</span><span class="nm">${label}</span>`); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.onclick = (e) => { e.stopPropagation(); fn(b); }; m.append(b); return b; };
+  item(IC.pen, 'Rename', () => { m.remove(); renameChat(c, head); });
+  item(IC.pin, c.pinned ? 'Unpin' : 'Pin to top', () => { m.remove(); chatAct(c.id, { action: 'pin', pinned: !c.pinned }); });
+  item(IC.dup, 'Duplicate', async () => { m.remove(); select(null); $('#input').value = c.goal ?? c.title; autosize(); $('#input').focus(); });
+  item(IC.copy, 'Copy goal', () => { m.remove(); navigator.clipboard?.writeText(c.goal ?? c.title).then(() => toast('Copied')); });
+  if (c.status === 'running') item(IC.x, 'Stop', () => { m.remove(); call('POST', '/api/org/stop', { runId: c.id }).catch((e) => toast(e.message)); });
+  m.append(h('div', 'msep'));
+  let armed = false;
+  item(IC.trash, 'Delete', async (b) => {
+    if (!armed) { armed = true; b.querySelector('.nm').textContent = c.status === 'running' ? 'Stop and delete for good?' : 'Delete for good?'; b.classList.add('arm'); return; }
+    m.remove();
+    if (await chatAct(c.id, { action: 'delete' })) toast('Chat deleted');
+  }, 'danger');
+  document.body.append(m);
+  const r = at ? { left: at.clientX, bottom: at.clientY } : head.querySelector('.nmore').getBoundingClientRect();
+  m.style.left = `${Math.min(r.left, window.innerWidth - 260)}px`; m.style.top = `${Math.min(r.bottom + 4, window.innerHeight - m.offsetHeight - 8)}px`;
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('pointerdown', off); } }), 0);
+  m.onkeydown = (e) => { if (e.key === 'Escape') m.remove(); };
 }
 function swarmKids(r, k) {
   const agents = [...r.agents.values()];
@@ -321,7 +380,8 @@ function renderRunbar() {
   bar.hidden = !r;
   if (!r) return;
   const live = r.status === 'running';
-  $('#chatTitle').textContent = (r.goal ?? r.task).split('\n')[0];
+  $('#chatTitle').textContent = (r.title || r.goal || r.task).split('\n')[0];
+  $('#chatTitle').ondblclick = () => { const head = [...document.querySelectorAll('#chatTree .chat.on > .nrow')][0]; const c = chatsOf(S.settings.dir).find((x) => x.id === r.id); if (head && c) renameChat(c, head); };
   $('#chatTitle').title = r.goal ?? r.task;
   $('#phaseDot').className = `dot ${r.approval ? 'waiting' : live ? (r.phase ?? 'running') : r.status}`;
   $('#phaseText').textContent = r.approval ? 'Waiting for your approval' : live ? (r.phaseText ?? 'Working') : `${r.status[0].toUpperCase()}${r.status.slice(1)}${r.endNote ? ` · ${r.endNote}` : ''}`;

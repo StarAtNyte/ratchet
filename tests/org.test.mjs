@@ -181,3 +181,27 @@ test('conversation that is not a question is answered too; work goes on to plann
   await until(() => events.some((e) => e.kind === 'agent.start' && e.runId === run2.id && /^plan/.test(e.id)), 60000);
   swarm.stop(run2.id);
 });
+
+test('chats can be renamed, pinned and deleted; names and pins survive a restart', async () => {
+  const { existsSync, readFileSync } = await import('node:fs');
+  const { swarm, org, events } = setup();
+  const run = org.start({ goal: 'hi' });
+  await until(() => run.status !== 'running');
+  swarm.updateMeta(run.id, { title: 'Greeting test' });
+  swarm.updateMeta(run.id, { pinned: true });
+  const meta = JSON.parse(readFileSync(join(run.root, 'meta.json'), 'utf8'));
+  assert.equal(meta.title, 'Greeting test'); assert.equal(meta.pinned, true); assert.equal(meta.task, 'hi', 'the goal is kept');
+  assert.ok(events.some((e) => e.kind === 'run.meta' && e.title === 'Greeting test' && e.pinned));
+  // a fresh server over the same workspace restores the name and pin
+  const swarm2 = new Swarm({ pool: swarm.pool, emit: () => {}, settings: { ...swarm.settings } });
+  swarm2.restore(20);
+  const back = [...swarm2.runs.values()].find((r) => r.root === run.root);
+  assert.equal(back.title, 'Greeting test'); assert.equal(back.pinned, true);
+  swarm.updateMeta(run.id, { title: null });
+  assert.equal(JSON.parse(readFileSync(join(run.root, 'meta.json'), 'utf8')).title, undefined, 'clearing the name falls back to the goal');
+  swarm.remove(run.id);
+  assert.ok(!existsSync(run.root), 'the folder is gone');
+  assert.ok(!swarm.runs.has(run.id));
+  assert.ok(events.some((e) => e.kind === 'run.remove' && e.runId === run.id));
+  assert.throws(() => swarm.remove(run.id), /No such chat/);
+});
