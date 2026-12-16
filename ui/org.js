@@ -931,7 +931,7 @@ function panelFiles(p) {
   if (!S.ftabs.length) { p.append(h('div', 'empty', 'Open a file from the tree on the left.')); return; }
   const tabs = h('div', 'ftabs');
   for (const f of S.ftabs) {
-    const b = h('button', f === S.factive ? 'on' : '', `<span>${esc(f.split('/').pop())}</span><span class="x" aria-label="Close">×</span>`); b.type = 'button'; b.title = f;
+    const b = h('button', f === S.factive ? 'on' : '', `<span>${S.fedit?.path === f && S.fedit.dirty ? '● ' : ''}${esc(f.split('/').pop())}</span><span class="x" aria-label="Close">×</span>`); b.type = 'button'; b.title = f;
     b.onclick = (ev) => {
       if (ev.target.classList.contains('x')) { S.ftabs = S.ftabs.filter((x) => x !== f); if (S.factive === f) S.factive = S.ftabs.at(-1) ?? null; }
       else S.factive = f;
@@ -943,15 +943,103 @@ function panelFiles(p) {
   const f = S.fcache.get(S.factive);
   if (!f) { p.append(h('div', 'empty', 'Loading…')); return; }
   if (f.error || f.binary) { p.append(h('div', 'empty', esc(f.error ?? 'Binary file; not shown.'))); return; }
-  const isMd = /\.md$/i.test(S.factive);
+  const path = S.factive;
+  const ed = S.fedit?.path === path ? S.fedit : null;
+  const isNb = /\.ipynb$/i.test(path);
+  // toolbar: edit / save / cancel, and why a file cannot be edited
+  const bar = h('div', 'fbar');
+  const canEdit = !f.truncated && f.size <= 2 * 1024 * 1024;
+  bar.append(h('span', 'fpath', esc(path)));
+  if (ed?.dirty) bar.append(h('span', 'fdirty', 'unsaved'));
+  if (!canEdit) bar.append(h('span', 'note', 'too large to edit here'));
+  else if (!ed && !isNb) { const b = h('button', 'ghost', 'Edit'); b.type = 'button'; b.onclick = () => { S.fedit = { path, text: f.text, dirty: false }; p.dataset.file = '__stale'; schedule(); }; bar.append(b); }
+  else if (ed) {
+    const cancel = h('button', 'ghost', ed.dirty ? 'Discard' : 'Done'); cancel.type = 'button';
+    cancel.onclick = () => { S.fedit = null; p.dataset.file = '__stale'; schedule(); };
+    const save = h('button', 'primary', 'Save'); save.type = 'button'; save.disabled = !ed.dirty;
+    save.onclick = () => saveEdit();
+    bar.append(cancel, save);
+  }
+  p.append(bar);
+  if (isNb) { renderNotebook(p, f, path); return; }
+  if (ed) {
+    const ta = h('textarea', 'feditor'); ta.value = ed.text; ta.spellcheck = false;
+    ta.oninput = () => { ed.text = ta.value; if (!ed.dirty) { ed.dirty = true; renderFileBar(); } };
+    ta.onkeydown = (e) => {
+      if (e.key === 'Tab') { e.preventDefault(); const a = ta.selectionStart; ta.setRangeText('    ', a, ta.selectionEnd, 'end'); ta.oninput(); }
+      if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); saveEdit(); }
+      if (e.key === 'Escape') e.stopPropagation();
+    };
+    p.append(ta);
+    queueMicrotask(() => ta.focus());
+    return;
+  }
+  const isMd = /\.md$/i.test(path);
   if (isMd) { const d = h('div', 'md'); d.style.marginTop = '12px'; d.innerHTML = md(f.text, cur()?.tickets); p.append(d); }
   else {
     const code = h('div', 'code'); code.style.marginTop = '8px';
-    const lines = f.text.split('\n'); const cm = /\.(py|sh|toml|ya?ml|gitignore|env|r)$|^\./i.test(S.factive.split('/').pop()) ? /^\s*#/ : /^\s*(\/\/|\/\*|\*)/;
+    const lines = f.text.split('\n'); const cm = /\.(py|sh|toml|ya?ml|gitignore|env|r)$|^\./i.test(path.split('/').pop()) ? /^\s*#/ : /^\s*(\/\/|\/\*|\*)/;
     code.innerHTML = lines.map((l, i) => `<span class="ln">${i + 1}</span><span class="lc${cm.test(l) ? ' c' : ''}">${esc(l) || ' '}</span>`).join('');
+    code.ondblclick = () => { if (canEdit) { S.fedit = { path, text: f.text, dirty: false }; p.dataset.file = '__stale'; schedule(); } };
     p.append(code);
   }
   if (f.truncated) p.append(h('p', 'note', `Showing the first 512 KB of ${fmtSize(f.size)}.`));
+}
+function renderFileBar() { const p = $('#panel'); const old = p.querySelector('.fbar .fdirty'); if (!old) { const s = h('span', 'fdirty', 'unsaved'); p.querySelector('.fbar .fpath')?.after(s); } const sv = p.querySelector('.fbar .primary'); if (sv) sv.disabled = false; const c = p.querySelector('.fbar .ghost'); if (c) c.textContent = 'Discard'; }
+async function saveEdit() {
+  const ed = S.fedit; if (!ed?.dirty) return;
+  const f = S.fcache.get(ed.path);
+  try {
+    const j = await call('POST', '/api/file', { path: ed.path, text: ed.text, mtime: f?.mtime });
+    S.fcache.set(ed.path, { ...f, text: ed.text, size: j.size, mtime: j.mtime });
+    ed.dirty = false; toast(`Saved ${ed.path.split('/').pop()}`, false);
+    if (/\.ipynb$/i.test(ed.path)) S.fedit = null;
+  } catch (e) { toast(e.message); }
+  $('#panel').dataset.file = '__stale'; schedule();
+}
+
+/** A notebook as cells: markdown rendered, code with its outputs; double-click a cell to edit its source. Saving keeps outputs. */
+function renderNotebook(p, f, path) {
+  let nb;
+  try { nb = JSON.parse(S.fedit?.path === path && S.fedit.nb ? JSON.stringify(S.fedit.nb) : f.text); } catch { p.append(h('div', 'empty', 'This notebook is not valid JSON.')); return; }
+  const lang = nb.metadata?.kernelspec?.language ?? nb.metadata?.language_info?.name ?? 'python';
+  const src = (c) => (Array.isArray(c.source) ? c.source.join('') : String(c.source ?? ''));
+  const box = h('div', 'nb');
+  (nb.cells ?? []).forEach((c, i) => {
+    const cell = h('div', `nbcell nb-${c.cell_type}`);
+    const editing = S.fedit?.path === path && S.fedit.cell === i;
+    const head = h('div', 'nbh', `<span>${c.cell_type === 'code' ? `[${c.execution_count ?? ' '}]` : c.cell_type}</span>`);
+    cell.append(head);
+    if (editing) {
+      const ta = h('textarea', 'feditor nbedit'); ta.value = src(c); ta.spellcheck = false;
+      ta.style.height = `${Math.min(600, 40 + 19 * ta.value.split('\n').length)}px`;
+      ta.oninput = () => { const lines = ta.value.split('\n'); S.fedit.nb.cells[i].source = lines.map((l, k) => (k < lines.length - 1 ? `${l}\n` : l)).filter((l, k) => l !== '' || k < lines.length - 1); S.fedit.text = `${JSON.stringify(S.fedit.nb, null, 1)}\n`; if (!S.fedit.dirty) { S.fedit.dirty = true; renderFileBar(); } };
+      ta.onkeydown = (e) => {
+        if (e.key === 'Tab') { e.preventDefault(); ta.setRangeText('    ', ta.selectionStart, ta.selectionEnd, 'end'); ta.oninput(); }
+        if ((e.ctrlKey || e.metaKey) && e.key === 's') { e.preventDefault(); saveEdit(); }
+        if (e.key === 'Escape') e.stopPropagation();
+      };
+      cell.append(ta); queueMicrotask(() => ta.focus());
+    } else if (c.cell_type === 'markdown') {
+      const d = h('div', 'md'); d.innerHTML = md(src(c), cur()?.tickets); cell.append(d);
+    } else {
+      cell.append(h('pre', `nbsrc lang-${esc(lang)}`, esc(src(c)) || ' '));
+    }
+    if (c.cell_type === 'code' && !editing) for (const o of c.outputs ?? []) {
+      const data = o.data ?? {};
+      const img = data['image/png'] ?? data['image/jpeg'];
+      if (img) { const im = h('img', 'nbimg'); im.src = `data:${data['image/png'] ? 'image/png' : 'image/jpeg'};base64,${String(Array.isArray(img) ? img.join('') : img).replace(/\s/g, '')}`; im.alt = 'cell output'; cell.append(im); continue; }
+      const text = o.text ?? data['text/plain'] ?? (o.output_type === 'error' ? `${o.ename}: ${o.evalue}` : '');
+      const t = Array.isArray(text) ? text.join('') : String(text ?? '');
+      if (t) cell.append(h('pre', `nbout${o.output_type === 'error' || o.name === 'stderr' ? ' err' : ''}`, esc(t.length > 20000 ? `${t.slice(0, 20000)}\n…` : t.replace(/\x1b\[[0-9;]*m/g, ''))));
+    }
+    cell.ondblclick = () => { if (editing) return; if (!S.fedit || S.fedit.path !== path) S.fedit = { path, nb: JSON.parse(f.text), text: f.text, dirty: false }; S.fedit.cell = i; p.dataset.file = '__stale'; schedule(); };
+    cell.title = editing ? '' : 'Double-click to edit this cell';
+    box.append(cell);
+  });
+  if (!(nb.cells ?? []).length) box.append(h('div', 'empty', 'An empty notebook.'));
+  p.append(box);
+  p.append(h('p', 'note', 'Double-click a cell to edit its source. Outputs are kept as they are; run the notebook yourself (or ask the team) to refresh them.'));
 }
 
 // ---------- usage: quota of every account ----------

@@ -38,6 +38,32 @@ const RESTORE_LIMIT = 20; // earlier runs listed and reopened per workspace
 const readBody = async (req, max) => { let body = ''; for await (const c of req) { body += c; if (body.length > max) throw Object.assign(new Error('too large'), { status: 413 }); } try { return JSON.parse(body || '{}'); } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); } };
 const json = (res, code, obj) => void res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
 /** A path inside the workspace (symlinks resolved), or null. */
+/**
+ * Save a workspace text file from the editor. Only inside the workspace, never under .git, never binary or huge,
+ * and never over a newer version: if the file changed on disk since it was opened (an agent may be editing it), refuse.
+ */
+function saveFileIn(dir, j) {
+  const rel = String(j.path ?? '');
+  const parent = inside(dir, dirname(rel) || '.');
+  if (!parent) return [404, { error: 'not in the workspace' }];
+  const abs = join(parent.abs, basename(rel));
+  const relOut = relative(realpathSync(dir), abs);
+  if (relOut.startsWith('..') || isAbsolute(relOut) || /(^|\/)\.git(\/|$)/.test(relOut)) return [403, { error: 'that path cannot be edited here' }];
+  const text = String(j.text ?? '');
+  if (Buffer.byteLength(text) > 2 * 1024 * 1024) return [413, { error: 'files over 2 MB are not edited here' }];
+  if (existsSync(abs)) {
+    const st = statSync(abs);
+    if (!st.isFile()) return [400, { error: 'not a file' }];
+    if (st.size > 2 * 1024 * 1024) return [413, { error: 'files over 2 MB are not edited here' }];
+    if (readFileSync(abs).subarray(0, 8000).includes(0)) return [415, { error: 'binary files are not edited here' }];
+    if (j.mtime && Math.abs(st.mtimeMs - Number(j.mtime)) > 1) return [409, { error: 'The file changed on disk since you opened it. Reload it, then make your change again.', mtime: st.mtimeMs }];
+  }
+  const tmp = `${abs}.ratchet-${process.pid}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, abs);
+  return [200, { path: relOut, mtime: statSync(abs).mtimeMs, size: Buffer.byteLength(text) }];
+}
+
 function inside(root, rel) {
   try {
     const base = realpathSync(root);
@@ -342,7 +368,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
           if (!st.isFile()) return json(res, 400, { error: 'not a file' });
           const buf = readFileSync(at.abs).subarray(0, 512 * 1024);
           const binary = buf.subarray(0, 8000).includes(0);
-          return json(res, 200, { path: at.rel, size: st.size, truncated: st.size > buf.length, binary, text: binary ? '' : buf.toString('utf8') });
+          return json(res, 200, { path: at.rel, size: st.size, mtime: st.mtimeMs, truncated: st.size > buf.length, binary, text: binary ? '' : buf.toString('utf8') });
         }
         if (op === '/api/harnesses/detect' && req.method === 'GET') {
           const accounts = pool.list();
@@ -350,6 +376,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
           return json(res, 200, { home: homedir(), candidates: found.map((c) => ({ ...c, account: accounts.find((a) => a.harness === c.harness && sameDir(c.harness, a.configDir, c.configDir))?.id ?? null })), harnesses: HARNESSES });
         }
         if (req.method !== 'POST') return void res.writeHead(405).end();
+        if (op === '/api/file') { const [code, out] = saveFileIn(settings.dir, await readBody(req, 4 * 1024 * 1024)); return json(res, code, out); }
         const j = await readBody(req, 200000);
         if (op === '/api/harnesses/import') {
           const known = mock ? [] : detect();

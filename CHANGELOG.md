@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Organisation mode
+- Edit files in the Files panel: Edit (or double-click the code) opens an editor; Ctrl/Cmd+S saves. Saves stay inside the workspace, never touch .git, skip binary and large files, and refuse if the file changed on disk since you opened it (an agent may have edited it).
+- Notebooks (.ipynb) show as cells: markdown rendered, code with its outputs (text, errors, images). Double-click a cell to edit its source; saving keeps the outputs.
 - Resume at ticket level: an interrupted chat keeps its accepted tickets and puts unfinished ones back in the queue with their history, without re-planning. Chats interrupted in the last day resume by themselves when Ratchet starts (`autoResume`); otherwise use Resume in the chat's bar, /resume, or just write to it.
 - Desktop notifications when a plan needs approval, a chat finishes, or every account is limited: from the page when its tab is in the background, and through notify-send (osascript on macOS) when no page is open. /notify on|off.
 - Cost estimate and budget: the chat box shows about how many agents and dollars a new chat will take (learned from the workspace's earlier chats), and a Budget cap per chat (/budget). A chat that reaches its budget stops and says so; writing to it continues with the same budget again.
