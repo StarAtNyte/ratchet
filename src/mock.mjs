@@ -119,8 +119,10 @@ const json = (o, pre = '') => ({ ok: true, text: `${pre}\n\`\`\`json\n${JSON.str
 /** Organisation roles: director, leads, workers and reviewers, with a realistic share of rework. */
 async function mockOrg(role, prompt, step) {
   if (role === 'org-desk') {
-    await step('tool', 'Read README.md');
-    return { ok: true, text: '```json\n{"answer":"This workspace holds a small softmax kernel and its benchmark.","work":false}\n```' };
+    const last = /\nuser: ([^\n]*)\n(?![\s\S]*\nuser: )/.exec(prompt)?.[1] ?? '';
+    if (!/^(hi|hello|hey|halo)\b|\?|what is|who are you|cool|thanks/i.test(last.trim())) return { ok: true, text: '```json\n{"work":true}\n```' };
+    await step('text', 'Conversation, not work: answering directly.');
+    return { ok: true, text: '```json\n{"work":false,"reply":"Hi! This workspace holds a small softmax kernel and its benchmark. Give me a goal and I will set up the team."}\n```' };
   }
   if (role === 'org-plan') {
     const said = /\nuser: ([^\n]*)\n(?![\s\S]*\nuser: )/.exec(prompt)?.[1] ?? '';

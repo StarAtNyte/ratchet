@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Organisation mode
-- Fast replies: greetings get an instant answer with no agent, and short questions ("what is this?") go to one quick agent (Claude Haiku) that answers or hands over to the director. Only work requests start the director's planning.
+- The director reads every message first, with a short prompt: conversation of any kind (greetings, reactions, questions about the workspace or the team) is answered directly, and only work goes on to planning and the team.
 - Effort levels per role: Claude (`--effort`) and Codex (reasoning effort, with the levels each model supports) can be set next to the model in the Team editor or from the chat. Antigravity's effort is part of its model name.
 - Conversation is answered directly: a greeting or a question about the workspace gets a reply from the director, with no plan, no workstreams and no cycle used. Only requests that need work start the team.
 - Roles by harness and model: each role (director, lead, researcher, engineer, reviewer) lists which harnesses may play it and the model each runs, with models read from the CLIs (`agy models`, `opencode models`, Codex's model cache). By default Antigravity directs and leads, and Claude Code and Codex research, build and review. You can also change the team from the chat ("make Claude opus the reviewer").

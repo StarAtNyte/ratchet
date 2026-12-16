@@ -108,7 +108,7 @@ test('a conversational message is answered directly: no plan, no workstreams, no
   const { swarm, org, events } = setup();
   const run = org.start({ goal: 'hi' });
   await until(() => run.status !== 'running');
-  assert.ok(!events.some((e) => e.kind === 'agent.start' && e.runId === run.id), 'a greeting starts no agent at all');
+  assert.deepEqual(events.filter((e) => e.kind === 'agent.start' && e.runId === run.id).map((e) => e.id.replace(/\d+$/, '')), ['desk'], 'only the director reads it; nothing is planned');
   assert.equal(run.status, 'done');
   assert.equal(run.org.streams.length, 0, 'no workstreams for a greeting');
   assert.equal(run.org.cycle, 0, 'no cycle used');
@@ -153,12 +153,31 @@ test('team changes asked for in chat apply to new agents, with per-harness model
   org.swarm.stop(run.id);
 });
 
-test('a short question goes to the quick desk agent, not the planner', async () => {
+test('a question is answered by the director directly, not planned', async () => {
   const { org, events } = setup();
   const run = org.start({ goal: 'what is this workspace?' });
   await until(() => run.status !== 'running');
   const started = events.filter((e) => e.kind === 'agent.start' && e.runId === run.id).map((e) => e.id);
   assert.deepEqual(started.map((id) => id.replace(/\d+$/, '')), ['desk']);
   assert.match(run.org.chat.at(-1).text, /softmax kernel/);
+  assert.ok(events.filter((e) => e.kind === 'agent.assign' && e.runId === run.id).every((e) => e.harness === 'antigravity'), 'the director (agy) reads it');
   assert.equal(run.org.streams.length, 0);
+});
+
+test('conversational remarks that are not questions also get the quick desk, not a plan', async () => {
+  const { org, events } = setup();
+  const run = org.start({ goal: 'that is cool, who are you' });
+  await until(() => run.status !== 'running');
+  assert.ok(events.some((e) => e.kind === 'agent.start' && e.runId === run.id && /^desk/.test(e.id)));
+  assert.ok(!events.some((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)), 'no planning');
+});
+
+test('conversation that is not a question is answered too; work goes on to planning', async () => {
+  const { swarm, org, events } = setup();
+  const run = org.start({ goal: 'that is cool, who are you' });
+  await until(() => run.status !== 'running');
+  assert.ok(!events.some((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)), 'no planning');
+  const run2 = org.start({ goal: 'make the kernel faster' });
+  await until(() => events.some((e) => e.kind === 'agent.start' && e.runId === run2.id && /^plan/.test(e.id)), 60000);
+  swarm.stop(run2.id);
 });

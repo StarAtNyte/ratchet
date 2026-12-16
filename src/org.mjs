@@ -48,9 +48,6 @@ export const SIZES = {
   deep: { workstreams: 6, tickets: 8, rework: 3, waves: 2, cycles: 2 },
 };
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const GREETING = /^(hi+|hello|hey+|halo|hallo|hiya|yo|sup|howdy|thanks?|thank you|thx|ty|ok(ay)?|cool|nice|great|good (morning|afternoon|evening))[\s!.?,:)]*(there|team|director)?[\s!.?:)]*$/i;
-const QUESTION = /\?\s*$|^\W*(what|why|how|where|who|which|when|is|are|can|could|does|do|did|should|explain|tell me|describe|summari[sz]e)\b|\bwhat('s| is| are| does)\b/i;
-const WORK_WORDS = /\b(fix|implement|build|write|add|create|refactor|optimi[sz]e|improve|speed up|train|benchmark|research|investigate|change|update|remove|delete|deploy|submit|migrate|port|rewrite|generate|design|make|run|test|try)\b/i;
 const LIMIT_MAX = { workstreams: 8, tickets: 12, rework: 5, waves: 3, cycles: 10, parallel: 16 };
 const ROSTER_FILE = join(HOME, 'org.json');
 
@@ -387,28 +384,19 @@ export class Org {
   }
 
   /**
-   * Front desk for the latest user message, before any planning. Greetings get an instant reply with no agent;
-   * short questions go to one quick agent (Claude Haiku when available) that answers or hands over to the director.
-   * Returns a reply string, or null when the message needs the director.
+   * The director reads every new user message first, with a short prompt: conversation is answered on the spot,
+   * and only work goes on to planning. Returns the reply, or null when the message needs the team.
    */
   async desk(run) {
     const O = run.org;
-    const said = String(O.chat.findLast?.((c) => c.from === 'user')?.text ?? O.goal).trim();
-    if (GREETING.test(said)) {
-      const prior = O.reports.length || O.chat.filter((c) => c.from === 'director').length;
-      return prior ? 'Hi again. What should the team work on next?' : `Hi. I'm the director for ${basename(this.settings.dir) || 'this workspace'}. Ask me about the workspace, or give me a goal and I'll set up a team to work on it.`;
-    }
-    if (said.length > 280 || WORK_WORDS.test(said) || !QUESTION.test(said)) return null;
-    this.status(run, 'planning', 'Thinking');
-    const accts = this.swarm.pool.list().filter((a) => a.enabled !== false && a.authed !== false);
-    const fast = accts.filter((a) => a.harness === 'claude').map((a) => a.id);
-    const res = await this.swarm.agent(run, {
-      id: `desk${++O.cseq}`, title: 'Quick answer', role: 'director', parent: null, pref: fast.length ? 'claude' : 'any', allow: fast.length ? fast : null, models: { claude: 'haiku' },
-      prompt: `[[ROLE:org-desk]]\nYou are the front desk of an AI organisation working in this workspace. Answer the user's message yourself if a quick look (at most three short commands or file reads) is enough: questions about what this workspace is, where things stand, what a file does, or small talk. If it needs real work (changes, experiments, research with deliverables, reviews), do not start it; hand it to the director.\n${this.swarm.ctx(run)}\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"answer":"your full answer in plain prose, or empty","work":false}\n\`\`\`\nSet "work": true (and leave "answer" empty) to hand the message to the director.`,
+    this.status(run, 'planning', 'Reading your message');
+    const res = await this.call(run, 'director', {
+      id: `desk${++O.cseq}`, title: 'Read your message', parent: null,
+      prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.settings.dir}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for work:\n\`\`\`json\n{"work":true}\n\`\`\``,
     });
     if (run.abort.signal.aborted || !res.ok) return null;
     const j = extractJson(res.text);
-    return j && j.work !== true && String(j.answer ?? '').trim() ? String(j.answer).trim() : null;
+    return j && j.work !== true && String(j.reply ?? '').trim() ? String(j.reply).trim() : null;
   }
 
   async plan(run) {
