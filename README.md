@@ -1,8 +1,10 @@
 <h1 align="center">RATCHET</h1>
 
-<p align="center"><b>A swarm research harness with a live web terminal.</b><br>
-Point it at a folder, hand it a task, and it fans the work out across many agents, harnesses and paid accounts.<br>
-Claims get cross-checked by a different model family, and measurable targets are optimised by an evolutionary loop that only ever turns forward.</p>
+<p align="center"><b>An organisation of coding agents you can talk to.</b><br>
+Point it at a folder and tell the director what you want. It plans the work, project leads write tickets, researchers and engineers do them, and reviewers from a different model family accept, send back or reject every result.<br>
+Work fans out across every Claude Code, Codex, Antigravity and OpenCode login you own, and measurable targets are optimised by an evolutionary loop that only ever turns forward.</p>
+
+<p align="center"><img src="docs/assets/screens/swarm.webp" alt="A chat with the director while three workstreams run. The sidebar shows the chat's live swarm: workstreams, tickets, and the agent on each with its account and current command." width="900"></p>
 
 ---
 
@@ -10,6 +12,7 @@ Claims get cross-checked by a different model family, and measurable targets are
 
 A single coding agent in a single account hits two walls: it runs out of quota, and it checks its own work. Ratchet is built around removing both.
 
+- **An organisation, not a chatbot.** A director plans, leads break work into tickets with acceptance criteria, workers do it, and reviewers check it. Each role can run on a different harness and model; by default Antigravity directs and leads, and Claude Code and Codex do and review the work.
 - **Many accounts, one pool.** Register as many Claude Code, Codex and Antigravity logins as you own. Ratchet spreads work across them, tracks which are limited, and fails a task over to another account when one runs dry.
 - **Many harnesses, real cross-checking.** Different harnesses run different model families. Every claim a researcher makes is re-checked by an agent from a *different* harness, so a result is only as confirmed as an independent model could reproduce it.
 - **A ratchet for measurable work.** For kernels and other things with a score, an AlphaEvolve-style loop mutates, evaluates and archives candidates. A change only becomes champion if it is valid, strictly better, and does not regress on a hidden holdout.
@@ -46,11 +49,11 @@ ratchet --mock                  # simulated agents, burns no quota: try the UI f
 ratchet ~/path/to/workspace     # real agents; opens http://127.0.0.1:7777
 ```
 
-Run it from anywhere. With no folder it uses the current directory; you can change the workspace at any time without restarting by clicking the folder path in the header (folder browser, recent list, new folder) or with `dir <path>`. Recent workspaces are remembered in `~/.ratchet/state.json`. A yellow **MOCK** badge in the header shows when simulated agents are on.
+Run it from anywhere. With no folder it uses the current directory. Switch workspace at any time from the switcher in the middle of the top bar, with `/cd <folder>` in the chat, or with `dir <path>` in the Terminal. Recent workspaces are remembered in `~/.ratchet/state.json`. A **Mock** chip in the top bar shows when simulated agents are on.
 
-Flags: `--port <n>`, `--mock`, `--no-open`. The page URL carries a random token and the server binds to localhost only.
+Flags: `--port <n>`, `--mock`, `--no-open`, `--foreground`. The page URL carries a random token and the server binds to localhost only.
 
-Type `run <your task>` into the terminal at the bottom and press enter. The swarm graph, account pool, live feed, claim ledger and report fill in as it runs. Type `help` for commands.
+On first start Ratchet finds the logins already on the machine and opens **Harnesses** to confirm them. Then type what you want into the chat. A greeting or a question gets a direct answer; a request for work starts the team.
 
 ## Running in the background
 
@@ -68,24 +71,74 @@ After a restart Ratchet reloads the workspace's earlier runs. A run that was cut
 
 ## Organisation mode (the main page)
 
-The page Ratchet opens is an organisation of agents that you talk to. You give the **director** a goal in the chat, and it plans how the work is split:
+The page Ratchet opens is an organisation of agents that you talk to.
 
 ```
-you ⇄ director ── plans workstreams, answers you, signs off each cycle
+you ⇄ director ── reads every message: answers conversation itself, plans work, signs off each cycle
         └─ project lead (one per workstream) ── writes tickets with acceptance criteria, reviews the workstream, adds follow-ups
              └─ researcher / engineer ── works a ticket and submits evidence
                   └─ reviewer, from another model family ── accept · send back for rework · reject
 ```
 
+### Talking to the director
+
+Every message goes to the director first, with a short prompt that asks one thing: is this conversation or work? Greetings, reactions, questions about the workspace ("what is this?", "where do we stand?") and questions about the team are answered directly: no plan, no workstreams, no cycle used. Only a request that needs work done goes on to planning. Messages you send while the team works reach every agent that starts afterwards, and the director replies. Writing to a finished chat starts another cycle with your new direction.
+
+### The team: roles, harnesses, models, effort
+
+<p align="center"><img src="docs/assets/screens/team.webp" alt="The Team popover: each role lists the harnesses that may play it, and for each harness a model and an effort level." width="760"></p>
+
+Each role lists which harnesses may play it and, for each harness, the model it runs and (for Claude Code and Codex) the reasoning effort. Model lists come from the CLIs themselves: `agy models`, `opencode models`, Codex's model cache, and Claude's model names. Effort is passed as `--effort` to Claude Code and as the reasoning effort to Codex, limited to the levels each model supports; Antigravity puts the effort in the model name (`gemini-4-neon-high`).
+
+| Role | Default harnesses | Does |
+| --- | --- | --- |
+| Director | Antigravity | Reads every message, plans workstreams, signs off |
+| Lead | Antigravity | Turns a workstream into tickets, reviews it |
+| Researcher | Claude Code, Codex | Reads, analyses, experiments |
+| Engineer | Claude Code, Codex | Builds and measures |
+| Reviewer | Claude Code, Codex | Checks work, always from a different model family than its author |
+
+Change it in the **Team** button of the chat box, in the **Team** panel (which also pins specific accounts and sets sub-agents and limits), with `/model director antigravity gemini-pro-orchestrator` or `/effort engineer codex high`, or just by asking the director ("make Claude opus the reviewer"). Changes are saved in `~/.ratchet/org.json` and apply to agents started from then on.
+
+### How work is checked
+
+<p align="center"><img src="docs/assets/screens/ticket.webp" alt="A ticket in the side panel: its brief, acceptance criteria checked off by the reviewer, and two attempts, the first sent back by a Codex reviewer and the second accepted by a Claude reviewer." width="900"></p>
+
 - **Tickets and reviews.** Every ticket has acceptance criteria written before work starts. A reviewer from a different harness checks the submission against them, re-running commands and opening sources. *Accept* counts only if every criterion was confirmed met; otherwise it is downgraded to rework. A ticket sent back gets the feedback point by point. Its last rework attempt goes to a different harness. When it runs out of attempts, or is rejected, it is escalated to its lead, who can re-scope it in a follow-up wave.
 - **Coordination.** Tickets declare the workspace files they modify. Tickets that touch the same file never run at the same time, and dependencies (`after T2`) wait for acceptance. If a dependency fails, the tickets that need it are dropped instead of running on bad input.
-- **Limits against cascades.** The number of workstreams per cycle, tickets per wave, rework attempts, follow-up waves, cycles per goal and parallel tickets are all capped. The run's agent and cost budgets also apply.
-- **You stay in the loop.** Messages you send while the team works go to every agent that starts afterwards, and the director replies. With **Independence: Approve plans**, the director waits for you to approve each plan or reply with changes. In the ticket panel you can accept, rework or reject any ticket yourself. Writing to a run that has finished starts another cycle with your new direction, and the same works for an interrupted run.
-- **Team.** In the **Team** tab you choose which accounts play each role, for example the director on `claude-1`, engineers on every Codex account, and reviewers on Claude and Antigravity. You also set each role's preferred harness and how many sub-agents a harness may fan out internally (Claude Code's Task tool). With no accounts chosen, a role may use any signed-in account. The roster is saved in `~/.ratchet/org.json`.
+- **Limits against cascades.** Workstreams per cycle, tickets per wave, rework attempts, follow-up waves, cycles per goal and parallel tickets are all capped, and **Size** in the chat box picks a preset per chat (*Quick*: one workstream, three tickets, one cycle; *Deep*: six workstreams, eight tickets, two cycles). The run's agent and cost budgets also apply.
+- **You stay in the loop.** With **Independence: Approve plans** the director waits for you to approve each plan or reply with changes. In the ticket panel you can accept, rework or reject any ticket yourself.
 
-The page has a sidebar, the chat, and a side panel that stays closed until you open something in it. Every divider can be dragged (arrow keys nudge a focused divider, double-click resets it) and sizes are remembered. **Top bar:** the workspace switcher in the middle lists your workspaces, opens another folder, and can drop the others from the list. **Sidebar:** *Chats* of the current workspace; each chat opens into its live swarm: workstreams, their tickets, and the agent working on each ticket with its account, elapsed time and current command. Below that, the workspace *Files*. **Chat:** a new chat opens with the composer in the middle and a few suggestions. While the team works, its hand-offs fold into one block per stretch of work with a checklist row per ticket (who did it, how many commands it ran, how often review sent it back, the verdict) that expands into the briefs, submissions, reviews and commands; a live strip shows what each running agent is doing right now. Ticket ids anywhere link to the ticket. **Side panel** (Board, Team and Report in the top bar, or click any ticket or file): *Ticket* (brief, criteria checked off by the reviewer, every attempt with its account, evidence and review, the live log, your override), *Board*, *Team*, *Files* (a read-only viewer with tabs) and *Report*. Esc closes it.
+### The chat box
 
-From the Terminal: `org [-m mode] [--approve] <goal>` and `team`. Everything is written to `<workspace>/.ratchet/runs/<id>/`: `events.jsonl`, `org.json` (streams and tickets), `tickets/<id>/` for each ticket's notes, and `REPORT.md`.
+<p align="center"><img src="docs/assets/screens/commands.webp" alt="Typing / in the chat box lists commands such as /new, /clear, /rename, /pin and /delete with a short description of each." width="900"></p>
+
+Type **@** anywhere for a list of the workspace's files and folders; picking a folder keeps the list open so you can go deeper. Type **/** at the start for commands; arguments complete as you type (roles, harnesses, the models a harness offers, effort levels, modes, recent workspaces). Arrow keys move, Tab or Enter picks, Esc closes.
+
+| Command | Does |
+| --- | --- |
+| `/new`, `/clear` | Start a fresh chat in this workspace |
+| `/rename <name>`, `/pin`, `/unpin` | Rename or pin the open chat |
+| `/delete` | Delete the open chat (type it twice to confirm) |
+| `/stop` | Stop the running chat |
+| `/mode <mode>`, `/size quick\|standard\|deep` | Mode and size for the next chat |
+| `/plan`, `/auto` | Approve plans yourself, or let the team work without asking |
+| `/model <role> <harness> <model>` | Model a harness runs for a role |
+| `/effort <role> <claude\|codex> <level>` | Reasoning effort for a role |
+| `/team`, `/harnesses`, `/board`, `/report`, `/files` | Open that dialog or panel |
+| `/cd <folder>` | Switch workspace |
+| `/copy`, `/help` | Copy the director's last message; list commands |
+
+### The page
+
+The page has a sidebar, the chat, and a side panel that stays closed until you open something in it. Every divider can be dragged (arrow keys nudge a focused divider, double-click resets it) and sizes are remembered.
+
+- **Top bar:** the workspace switcher in the middle lists your workspaces, opens another folder, and can drop the others from the list. Agents, tokens and cost of the open chat sit on the right.
+- **Sidebar:** the *Chats* of the current workspace, pinned ones first. Each chat opens into its live swarm: workstreams, their tickets, and the agent working on each ticket with its account, elapsed time and current command. Hover a chat for **⋯** (or right-click it) to rename, pin, duplicate, copy its goal, stop or delete it; double-click a name to rename it. Below the chats, the workspace *Files*.
+- **Chat:** a new chat opens with the composer in the middle and a few suggestions. While the team works, its hand-offs fold into one block per stretch of work with a checklist row per ticket (who did it, how many commands it ran, how often review sent it back, the verdict) that expands into briefs, submissions, reviews and commands; a live strip shows what each running agent is doing right now. Ticket ids anywhere link to the ticket.
+- **Side panel** (Board, Team and Report in the top bar, or click any ticket or file): *Ticket* (brief, criteria checked off by the reviewer, every attempt with its account, evidence and review, the live log, your override), *Board*, *Team*, *Files* (a read-only viewer with tabs) and *Report*. Esc closes it.
+
+From the Terminal: `org [-m mode] [--approve] <goal>` and `team`. Everything is written to `<workspace>/.ratchet/runs/<id>/`: `meta.json` (goal, name, pin), `events.jsonl`, `org.json` (streams and tickets), `tickets/<id>/` for each ticket's notes, and `REPORT.md`. Deleting a chat removes that folder.
 
 The original swarm dashboard, with the research swarm, the optimise loop, kernel campaigns, account sign-in and the shell, is at **Classic view** (`/classic`).
 
@@ -103,7 +156,7 @@ The screen is built to stay calm while dozens of agents run. Details appear only
 
 ## Accounts and harnesses
 
-An account is an isolated config folder plus a harness. Ratchet saves the account registry in `~/.ratchet/accounts.json` and isolated provider configuration in `~/.ratchet/accounts/`, so accounts are available across workspaces and restarts. Connect one from the UI:
+An account is an isolated config folder plus a harness. Ratchet saves the account registry in `~/.ratchet/accounts.json` and isolated provider configuration in `~/.ratchet/accounts/`, so accounts are available across workspaces and restarts. Most accounts are found automatically (see below). To connect one by hand from the classic view:
 
 1. In the **Accounts** panel click **+ Add** and pick a harness.
 2. The account's details open. For Claude and Codex, sign-in starts automatically: click **open sign-in page**, approve in the browser, and for Claude paste the code it shows into the box (Codex shows a device code in the log). The account flips to *signed in*.
@@ -119,7 +172,9 @@ accounts                   # status, load, done/failed, reset times
 account rm <id>
 ```
 
-The first start registers every login already on the machine. It finds the CLIs on PATH and in common install folders (`claude`, `codex`, `agy`, `opencode`, `gemini`, including `~/.opencode/bin`). It also reads wrapper scripts such as `claude2` (`exec env CLAUDE_CONFIG_DIR=~/.claude-2 claude "$@"`) and registers the folder each one points at as its own account, and it picks up extra config folders such as `~/.claude-3` or `~/.codex-account-2`. **Harnesses** in the top bar runs the same detection at any time. It shows which logins are signed in, connects the ones you tick, signs accounts in (open the sign-in page, paste the code), checks them, includes or excludes them and removes them. Whenever new logins appear on the machine, the dialog opens by itself.
+The first start registers every login already on the machine. It finds the CLIs on PATH and in common install folders (`claude`, `codex`, `agy`, `opencode`, `gemini`, including `~/.opencode/bin`). It also reads wrapper scripts such as `claude2` (`exec env CLAUDE_CONFIG_DIR=~/.claude-2 claude "$@"`) and registers the folder each one points at as its own account, and it picks up extra config folders such as `~/.claude-3` or `~/.codex-account-2`. **Harnesses** in the top bar runs the same detection at any time. It shows which logins are signed in, connects the ones you tick, signs accounts in (open the sign-in page, paste the code), checks them, includes or excludes them and removes them (click Remove twice to confirm). Whenever new logins appear on the machine, the dialog opens by itself. If a wrapper such as `claude2` points at a signed-in folder while an older Ratchet account of the same number points at an empty one, the account is moved to the wrapper's folder.
+
+Each harness has its own model setting: Claude Code gets `--model` and `--effort`, Codex the SDK's model and reasoning effort, Antigravity and OpenCode `--model`. A model set for a role (above) wins over the account's own. A model a harness rejects for your plan (for example Codex reporting a model is not supported with a ChatGPT account) fails that attempt and the task moves to another account, so fix the model in the harness's own config or pick another in the Team editor.
 
 | Harness | How Ratchet drives it | Per-account isolation |
 | --- | --- | --- |
@@ -220,7 +275,16 @@ How it works:
 - **Experiment log and memory.** Like autoresearch's results log, every attempt goes to `results.tsv` (generation, parent, family, score, keep / discard / crash / not-novel, idea) and the recent log is in every candidate's prompt. Failed ideas are fed back with their reason; parents currently being mutated are avoided.
 - **Git ratchet.** In a git workspace every new champion is committed on branch `ratchet/<run>` with its idea and score, so the history is auditable and any step can be checked out.
 
-Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `failures.jsonl`, `snap/<candidate>/`, and a `REPORT.md` with the improvement over baseline.
+Trust, following NVIDIA cuOpt's [algorithm-discovery skill](https://github.com/NVIDIA/cuopt/tree/main/skills/cuopt-mip-algorithm-discovery) and recent work on reward hacking in kernel search:
+
+- **Noise-aware promotion.** The baseline runs `baselineRuns` times (default 3); its spread sets the margin a candidate must beat (`minGain` is a floor). Scores are medians of repeated runs.
+- **Confirmation runs.** A candidate that looks like a win is re-run `confirmRuns` more times, and only then compared on the holdout. Passing once and failing on a re-run counts as flaky.
+- **Hypothesis, prediction, verdict.** Every candidate states what it changes, why, and the score it predicts; the report records whether the result confirmed, refuted or did not test the hypothesis.
+- **Audit.** Before a candidate becomes champion, a reviewer from another model family reads its diff for benchmark gaming (special-casing inputs, skipped work, cached results, weakened checks). Gains above `suspectGain` (default 50%) get extra scrutiny. A suspect audit rejects the candidate.
+- **Simplicity.** A candidate whose code is at least 15% smaller and no worse is accepted (`simplify`).
+- **Plateaus and reflection.** After `plateau` candidates without progress the loop switches to explorers. Every `reflectEvery` candidates (default 8) a reflection agent rewrites `opt/insights.md` (what works, what does not, what is untried), and every prompt includes it.
+
+Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `results.tsv` (with the verdict and prediction of every candidate), `insights.md`, `experiments/NNN-id/` (`report.json` and `change.diff` per candidate), `failures.jsonl`, `snap/<candidate>/`, and a `REPORT.md` comparing development and held-out scores, with measured noise, status counts, hypothesis verdicts and suspicious flags.
 
 ## Commands
 
@@ -234,7 +298,7 @@ Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `failures
 | `scores` | Quality of each research round in this workspace |
 | `opt init \| start [goal] \| apply` | Optimise loop |
 | `kernel list \| check \| run` | Kernel optimisation campaigns |
-| `dir [path\|n]`, `dir recent`, `dir mk <path>` | Show, change, list recent, or create-and-switch the workspace |
+| `dir [path\|n]`, `dir recent`, `dir mk <path>`, `dir forget <path>` | Show, change, list recent, create-and-switch, or drop a workspace from the list |
 | `accounts`, `account add\|login\|probe\|enable\|disable\|rm` | Manage the pool |
 | `runs`, `stop [id\|all]`, `report [id]` | Inspect and control runs |
 | `mode yolo\|auto` | `yolo` (default) = full permissions; `auto` = workspace-write sandbox |
@@ -252,7 +316,7 @@ Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `failures
 
 ## Status
 
-Version 1.0. Verified: every unit and integration test in CI; the full research round (plan, research, verify, rank, synthesise, judge) and the optimise loop with mock agents; real Claude Code headless and Antigravity calls; a real multi-account research round; sign-in flows for Claude Code and Codex. Not yet verified end to end: a real kernel optimisation on a GPU, `gemini` and `opencode` harnesses, and isolation of a second Antigravity account. Provider limit messages and reset times are parsed on a best-effort basis.
+Version 1.0. Verified: every unit and integration test in CI; organisation runs end to end with mock agents (planning, tickets, reviews, rework, approvals, conversation answered without planning, team changes from chat, chat rename, pin and delete); the full research round (plan, research, verify, rank, synthesise, judge) and the optimise loop with mock agents; real Claude Code headless and Antigravity calls; a real multi-account research round; sign-in flows for Claude Code and Codex. Not yet verified end to end: a real kernel optimisation on a GPU, `gemini` and `opencode` harnesses, and isolation of a second Antigravity account. Provider limit messages and reset times are parsed on a best-effort basis.
 
 ## Development
 
@@ -261,7 +325,7 @@ npm test          # node --test tests/*.test.mjs
 npm run demo      # ratchet --mock
 ```
 
-Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/org.mjs` (organisation mode: roles, tickets, reviews), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend: `org.*` is the main page, `index.html` + `app.js` the classic view).
+Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/org.mjs` (organisation mode: roles, tickets, reviews, the director's triage), `src/detect.mjs` (finds harness logins), `src/models.mjs` (models each harness offers), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend: `org.*` is the main page, `index.html` + `app.js` the classic view).
 
 ## Roadmap
 
