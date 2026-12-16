@@ -1,0 +1,122 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+process.env.RATCHET_HOME = mkdtempSync(join(tmpdir(), 'ratchet-home-'));
+const { AccountPool } = await import('../src/accounts.mjs');
+const { Swarm } = await import('../src/swarm.mjs');
+const { Org, gateReview, normalizeRoster } = await import('../src/org.mjs');
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'ratchet-org-'));
+  const events = [];
+  const emit = (e) => events.push(e);
+  const pool = new AccountPool(emit, { mock: true });
+  const swarm = new Swarm({ pool, emit, settings: { dir, mode: 'yolo', mock: true, slots: 8, workers: 6, agentTimeoutMin: 5, runAgentBudget: 200 } });
+  const org = new Org(swarm);
+  return { dir, events, pool, swarm, org };
+}
+const until = async (fn, ms = 60000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 50)); } };
+
+test('a review only accepts when every criterion is met', () => {
+  assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }, { n: 2, met: false }] }, 2).verdict, 'revise');
+  assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }] }, 2).verdict, 'revise', 'unscored criteria are not met');
+  assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }, { n: 2, met: true }] }, 2).verdict, 'accept');
+  assert.equal(gateReview(null, 1).verdict, 'revise');
+  assert.equal(gateReview({ verdict: 'reject', criteria: [] }, 1).verdict, 'reject');
+});
+
+test('roster is clamped and unknown accounts dropped', () => {
+  const r = normalizeRoster({ roles: { director: { accounts: ['claude-1', 'ghost', '../x'] } }, limits: { rework: 99, tickets: -3 } }, ['claude-1']);
+  assert.deepEqual(r.roles.director.accounts, ['claude-1']);
+  assert.equal(r.limits.rework, 5);
+  assert.equal(r.limits.tickets, 1);
+  assert.equal(r.roles.engineer.harness, 'codex');
+});
+
+test('an org run plans, works tickets through review and reports', async () => {
+  const { org, swarm, events, dir } = setup();
+  org.saveRoster({ roles: { director: { accounts: ['claude-1'] }, reviewer: { accounts: ['codex-1', 'antigravity-1'] } }, limits: { workstreams: 2, tickets: 3, rework: 1, waves: 1, cycles: 1, parallel: 3 } });
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  await until(() => run.status !== 'running');
+  assert.equal(run.status, 'done');
+  const tickets = [...run.org.tickets.values()];
+  assert.ok(tickets.length >= 2);
+  for (const t of tickets) assert.ok(['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status), `${t.id} ended ${t.status}`);
+  for (const t of tickets) assert.ok(t.attempts.length <= 2 + (t.extra ?? 0), 'rework is capped');
+  // the director ran only on its roster account; reviewers never on the author's harness when another exists
+  assert.ok([...run.agents.values()].filter((a) => a.role === 'director').every((a) => a.account === 'claude-1'));
+  for (const t of tickets) for (const a of t.attempts) if (a.review) assert.ok(['codex-1', 'antigravity-1'].includes(a.review.account));
+  for (const t of tickets) for (const a of t.attempts) if (a.review) assert.notEqual(a.review.harness, a.harness, `${t.id}: reviewed by its own model family`);
+  assert.ok(events.some((e) => e.kind === 'run.report'));
+  assert.ok(run.org.chat.some((c) => c.from === 'director' && c.report));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('plan approval waits for the user and a chat note revises the plan', async () => {
+  const { org, events, dir } = setup();
+  org.saveRoster({ limits: { workstreams: 1, tickets: 1, rework: 0, waves: 1, cycles: 1, parallel: 1 } });
+  const run = org.start({ goal: 'g', independence: 'plan' });
+  await until(() => run.org.gate);
+  await org.say(run.id, 'smaller please');
+  await until(() => events.filter((e) => e.kind === 'org.approval' && e.pending).length === 2);
+  await until(() => run.org.gate);
+  org.approve(run.id, { ok: true });
+  await until(() => run.status !== 'running');
+  assert.equal(run.status, 'done');
+  assert.equal(run.agents.has('plan1.2'), true, 'the plan was redone after the note');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('stopping a run waiting for approval ends it', async () => {
+  const { org, swarm, dir } = setup();
+  const run = org.start({ goal: 'g', independence: 'plan' });
+  await until(() => run.org.gate);
+  swarm.stop(run.id);
+  await until(() => run.status !== 'running');
+  assert.equal(run.status, 'stopped');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('without a roster, reviewers still come from another model family', async () => {
+  const { org, dir } = setup();
+  org.saveRoster({ limits: { workstreams: 2, tickets: 3, rework: 1, waves: 0, cycles: 1, parallel: 3 } });
+  const run = org.start({ goal: 'g' });
+  await until(() => run.status !== 'running');
+  let n = 0;
+  for (const t of run.org.tickets.values()) for (const a of t.attempts) if (a.review) { n++; assert.notEqual(a.review.harness, a.harness, `${t.id}`); }
+  assert.ok(n > 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('your reject on a ticket in flight sticks', async () => {
+  const { org, dir } = setup();
+  org.saveRoster({ limits: { workstreams: 1, tickets: 2, rework: 2, waves: 1, cycles: 1, parallel: 2 } });
+  const run = org.start({ goal: 'g' });
+  await until(() => [...(run.org?.tickets.values() ?? [])].some((t) => t.status === 'working'));
+  const t = [...run.org.tickets.values()].find((x) => x.status === 'working');
+  org.override(run.id, t.id, 'reject', 'wrong approach');
+  await until(() => run.status !== 'running');
+  assert.equal(t.status, 'rejected');
+  assert.equal(t.attempts.length, 1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('a conversational message is answered directly: no plan, no workstreams, no cycle used', async () => {
+  const { swarm, org, events } = setup();
+  const run = org.start({ goal: 'hi' });
+  await until(() => run.status !== 'running');
+  assert.equal(run.status, 'done');
+  assert.equal(run.org.streams.length, 0, 'no workstreams for a greeting');
+  assert.equal(run.org.cycle, 0, 'no cycle used');
+  assert.ok(!events.some((e) => e.kind === 'org.stream'), 'nothing was planned');
+  const replies = run.org.chat.filter((c) => c.from === 'director');
+  assert.equal(replies.length, 1);
+  assert.ok(!replies[0].plan?.length, 'the answer carries no plan');
+  // a follow-up that asks for work then plans as usual
+  org.say(run.id, 'make the kernel faster');
+  await until(() => run.org.streams.length > 0, 60000);
+  swarm.stop(run.id);
+});

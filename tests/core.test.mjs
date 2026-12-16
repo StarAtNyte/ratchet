@@ -45,8 +45,11 @@ test('parseReset handles relative and clock times', () => {
 });
 
 test('runEval parses json and bare-number scores, rejects failures', async () => {
-  assert.deepEqual(await runEval('echo noise; echo \'{"score":1.5,"ok":true}\'', '.', 10), { ok: true, score: 1.5 });
-  assert.deepEqual(await runEval('echo 2.5', '.', 10), { ok: true, score: 2.5 });
+  const j = await runEval('echo noise; echo \'{"score":1.5,"ok":true}\'', '.', 10);
+  assert.deepEqual([j.ok, j.score], [true, 1.5]);
+  assert.match(j.output, /noise/, 'the output tail is kept for the next generation');
+  const n = await runEval('echo 2.5', '.', 10);
+  assert.deepEqual([n.ok, n.score], [true, 2.5]);
   assert.equal((await runEval('echo \'{"score":1,"ok":false}\'', '.', 10)).ok, false);
   assert.equal((await runEval('exit 3', '.', 10)).ok, false);
 });

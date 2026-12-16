@@ -1,14 +1,16 @@
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, rmSync, appendFileSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, rmSync, appendFileSync, renameSync, realpathSync } from 'node:fs';
 import { homedir, availableParallelism, setPriority } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { dirname, join, extname, resolve } from 'node:path';
+import { dirname, join, extname, resolve, relative, isAbsolute, sep, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { AccountPool, HOME, codexIdentity } from './accounts.mjs';
 import { Swarm } from './swarm.mjs';
+import { Org, ROLES } from './org.mjs';
+import { detect, sameDir } from './detect.mjs';
 import { Optimizer } from './optimizer.mjs';
 import { ForgeSwarm } from './forge.mjs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
@@ -28,7 +30,19 @@ const VENDOR = {
   '/vendor/addon-fit.js': ['@xterm/addon-fit', 'lib/addon-fit.js'],
 };
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
-const MAX_EVENTS = 4000;
+const MAX_EVENTS = 30000;
+const RESTORE_LIMIT = 20; // earlier runs listed and reopened per workspace
+const readBody = async (req, max) => { let body = ''; for await (const c of req) { body += c; if (body.length > max) throw Object.assign(new Error('too large'), { status: 413 }); } try { return JSON.parse(body || '{}'); } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); } };
+const json = (res, code, obj) => void res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(obj));
+/** A path inside the workspace (symlinks resolved), or null. */
+function inside(root, rel) {
+  try {
+    const base = realpathSync(root);
+    const p = realpathSync(resolve(base, String(rel ?? '').replace(/^\/+/, '')));
+    const r = relative(base, p);
+    return r === '' || (!r.startsWith('..') && !isAbsolute(r)) ? { abs: p, rel: r } : null;
+  } catch { return null; }
+}
 
 /**
  * Keep the machine usable: Ratchet and everything it starts run at the lowest CPU priority,
@@ -91,8 +105,9 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   quietDefaults();
   const cpus = Number(process.env.RATCHET_CPUS) || Math.max(2, Math.floor(availableParallelism() / 4));
   const settings = { cpus, dir, mode: process.env.RATCHET_MODE === 'auto' ? 'auto' : 'yolo', mock, slots: 4, workers: 12, agentTimeoutMin: 30, rounds: 0, runAgentBudget: 80, runCostBudget: 0, recent: loadRecent().filter((d) => existsSync(d)) };
-  const remember = (d) => {
-    settings.recent = [d, ...settings.recent.filter((x) => x !== d)].slice(0, 8);
+  // remember(dir) puts a folder at the top of the recent list; remember(null, dir) takes one off it
+  const remember = (d, forget = null) => {
+    settings.recent = (d ? [d, ...settings.recent.filter((x) => x !== d)] : settings.recent.filter((x) => x !== forget)).slice(0, 12);
     try { writeFileSync(STATE, JSON.stringify({ recent: settings.recent })); } catch { /* best effort */ }
   };
   remember(dir);
@@ -101,7 +116,8 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   const swarm = new Swarm({ pool, emit, settings });
   const optimizer = new Optimizer(swarm);
   const forge = new ForgeSwarm(swarm);
-  const restored = swarm.restore();
+  const org = new Org(swarm);
+  const restored = swarm.restore(RESTORE_LIMIT);
   const say = (text, cls = '') => emit({ kind: 'term', text, cls });
 
   // Check non-interactive provider status on startup; never send a test prompt automatically.
@@ -207,6 +223,23 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       return;
     }
 
+    if (url.pathname === '/api/workspaces') {
+      if (!authed(req, url)) return void res.writeHead(401).end();
+      // every recent workspace with its organisation chats, read from run metadata so unopened workspaces list them too
+      const chats = (d) => {
+        const root = join(d, '.ratchet', 'runs');
+        let folders = [];
+        try { folders = readdirSync(root).sort().slice(-RESTORE_LIMIT); } catch { return []; }
+        const out = [];
+        for (const f of folders) {
+          try { const m = JSON.parse(readFileSync(join(root, f, 'meta.json'), 'utf8')); if (m.kind === 'org') out.push({ id: m.id, task: String(m.task ?? '').slice(0, 300), t: m.started ?? 0 }); } catch { /* not a run */ }
+        }
+        return out.reverse();
+      };
+      const dirs = [...new Set([settings.dir, ...settings.recent])].filter((d) => existsSync(d));
+      return json(res, 200, { home: homedir(), workspaces: dirs.map((d) => ({ dir: d, name: basename(d) || d, current: d === settings.dir, chats: chats(d) })) });
+    }
+
     if (url.pathname === '/api/ls') {
       if (!authed(req, url)) return void res.writeHead(401).end();
       const path = expand(url.searchParams.get('path') || settings.dir);
@@ -248,6 +281,67 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       if (url.pathname === '/api/login') startLogin(a);
       else logins.get(a.id)?.stdin.write(`${String(j.text ?? '').trim()}\n`);
       return void res.writeHead(204).end();
+    }
+
+    // ---- organisation mode ----
+    if (url.pathname.startsWith('/api/org/') || url.pathname.startsWith('/api/harnesses') || url.pathname === '/api/files' || url.pathname === '/api/file') {
+      if (!authed(req, url)) return void res.writeHead(401).end();
+      try {
+        const op = url.pathname;
+        if (op === '/api/org/roster' && req.method === 'GET') return json(res, 200, { roster: org.currentRoster(), roles: ROLES, harnesses: HARNESSES });
+        if (op === '/api/files' && req.method === 'GET') {
+          const at = inside(settings.dir, url.searchParams.get('path') ?? '');
+          if (!at || !statSync(at.abs).isDirectory()) return json(res, 404, { error: 'not a folder in the workspace' });
+          const hidden = url.searchParams.get('hidden') === '1';
+          const entries = readdirSync(at.abs, { withFileTypes: true })
+            .filter((d) => (hidden || !d.name.startsWith('.') || d.name === '.ratchet') && d.name !== 'node_modules' && d.name !== '.git')
+            .slice(0, 2000)
+            .map((d) => { const dirent = d.isDirectory(); let size = null; if (!dirent) { try { size = statSync(join(at.abs, d.name)).size; } catch { /* gone */ } } return { name: d.name, dir: dirent, size }; })
+            .sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name));
+          return json(res, 200, { path: at.rel, entries });
+        }
+        if (op === '/api/file' && req.method === 'GET') {
+          const at = inside(settings.dir, url.searchParams.get('path') ?? '');
+          if (!at) return json(res, 404, { error: 'not in the workspace' });
+          const st = statSync(at.abs);
+          if (!st.isFile()) return json(res, 400, { error: 'not a file' });
+          const buf = readFileSync(at.abs).subarray(0, 512 * 1024);
+          const binary = buf.subarray(0, 8000).includes(0);
+          return json(res, 200, { path: at.rel, size: st.size, truncated: st.size > buf.length, binary, text: binary ? '' : buf.toString('utf8') });
+        }
+        if (op === '/api/harnesses/detect' && req.method === 'GET') {
+          const accounts = pool.list();
+          const found = mock ? [] : detect();
+          return json(res, 200, { home: homedir(), candidates: found.map((c) => ({ ...c, account: accounts.find((a) => a.harness === c.harness && sameDir(c.harness, a.configDir, c.configDir))?.id ?? null })), harnesses: HARNESSES });
+        }
+        if (req.method !== 'POST') return void res.writeHead(405).end();
+        const j = await readBody(req, 200000);
+        if (op === '/api/harnesses/import') {
+          const known = mock ? [] : detect();
+          const added = [];
+          for (const it of Array.isArray(j.items) ? j.items.slice(0, 50) : []) {
+            // only folders and binaries the detector found can be imported; the client cannot name arbitrary paths
+            const c = known.find((k) => k.harness === it.harness && sameDir(k.harness, k.configDir, it.configDir ?? null));
+            if (!c) continue;
+            const a = pool.addExisting(c);
+            added.push(a.id);
+            if (['claude', 'codex'].includes(a.harness)) void execCommand(`account probe ${a.id}`, { say: () => {}, swarm, pool, settings, optimizer, remember });
+          }
+          return json(res, 200, { added });
+        }
+        if (op === '/api/org/roster') return json(res, 200, { roster: org.saveRoster(j.roster ?? {}) });
+        if (op === '/api/org/start') {
+          const mode = MODES[j.mode] ? j.mode : 'research';
+          const run = org.start({ goal: String(j.goal ?? '').slice(0, 10000), mode, independence: j.independence === 'plan' ? 'plan' : 'full' });
+          return json(res, 200, { runId: run.id });
+        }
+        const runId = String(j.runId ?? '');
+        if (op === '/api/org/say') return json(res, 200, org.say(runId, j.text));
+        if (op === '/api/org/approve') { org.approve(runId, { ok: !!j.ok, note: String(j.note ?? '').slice(0, 10000) }); return void res.writeHead(204).end(); }
+        if (op === '/api/org/ticket') { org.override(runId, String(j.ticket ?? ''), String(j.action ?? ''), String(j.note ?? '').slice(0, 4000)); return void res.writeHead(204).end(); }
+        if (op === '/api/org/stop') { swarm.stop(runId); return void res.writeHead(204).end(); }
+        return void res.writeHead(404).end();
+      } catch (e) { return json(res, e.status ?? 400, { error: e.message }); }
     }
 
     if (url.pathname === '/api/forge/tasks' && req.method === 'GET') {
@@ -337,7 +431,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       const controller = new AbortController();
       if (clientId) terminalCommands.set(clientId, controller);
       say(`❯ ${line}`, 'echo');
-      try { await execCommand(line, { say, swarm, pool, settings, optimizer, applyCpuLimit, forge, remember, signal: controller.signal }); }
+      try { await execCommand(line, { say, swarm, pool, settings, optimizer, applyCpuLimit, forge, remember, org, signal: controller.signal }); }
       catch (e) { say(`error: ${e.message}`, 'err'); }
       finally { if (clientId && terminalCommands.get(clientId) === controller) terminalCommands.delete(clientId); }
       return void res.writeHead(204).end();
@@ -351,8 +445,9 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       return void res.end(readFileSync(join(base, rel)));
     }
 
-    const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (file === 'index.html') res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
+    // the organisation workspace is the default page; the original swarm dashboard stays at /classic
+    const file = url.pathname === '/' ? 'org.html' : url.pathname === '/classic' ? 'index.html' : url.pathname.slice(1);
+    if (file.endsWith('.html')) res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
     const p = join(UI, file);
     if (!p.startsWith(UI) || !existsSync(p)) return void res.writeHead(404).end('not found');
     res.writeHead(200, { 'content-type': `${MIME[extname(p)] ?? 'text/plain'}; charset=utf-8`, 'cache-control': 'no-store' });

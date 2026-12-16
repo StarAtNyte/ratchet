@@ -1,0 +1,554 @@
+/**
+ * Org mode: the swarm run as an organisation.
+ *
+ *   you ⇄ director ── plans workstreams, talks to you, signs off each cycle
+ *            └─ project lead (one per workstream) ── writes tickets with acceptance criteria,
+ *                 │                                   reviews the workstream, adds follow-ups
+ *                 └─ researcher / engineer ── work a ticket, submit evidence
+ *                      └─ reviewer (another model family) ── accept · revise (rework) · reject
+ *
+ * Every hand-off is a message on the run's board (org.msg events), tickets move through a small
+ * state machine (org.ticket events), and all of it is persisted in events.jsonl like any run.
+ * Agents are started through Swarm.agent, so account failover, budgets and usage all apply.
+ * Which accounts play which role is the roster in ~/.ratchet/org.json.
+ *
+ * Limits keep the hierarchy from cascading: a bounded number of workstreams, tickets per
+ * workstream, rework attempts per ticket, follow-up waves per workstream and cycles per goal.
+ */
+import { join } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { extractJson } from './swarm.mjs';
+import { modeRules } from './modes.mjs';
+import { HOME } from './accounts.mjs';
+
+export const ROLES = {
+  director: { label: 'Director', summary: 'Orchestrator. Owns your goal, splits it into workstreams, answers you and signs off.' },
+  lead: { label: 'Project lead', summary: 'Turns a workstream into tickets with acceptance criteria, integrates results, asks for follow-ups.' },
+  researcher: { label: 'Researcher', summary: 'Reads papers and code, runs experiments, reports claims with evidence.' },
+  engineer: { label: 'Engineer', summary: 'Implements, tests and measures changes in the workspace.' },
+  reviewer: { label: 'Reviewer', summary: 'QA from another model family. Checks each submission against its criteria: accept, rework or reject.' },
+};
+export const ROLE_IDS = Object.keys(ROLES);
+const WORKER_ROLES = ['researcher', 'engineer'];
+
+export const DEFAULT_ROSTER = {
+  roles: {
+    director: { accounts: [], harness: 'claude', subagents: 0 },
+    lead: { accounts: [], harness: 'claude', subagents: 0 },
+    researcher: { accounts: [], harness: 'any', subagents: 2 },
+    engineer: { accounts: [], harness: 'codex', subagents: 2 },
+    reviewer: { accounts: [], harness: 'any', subagents: 0 },
+  },
+  limits: { workstreams: 4, tickets: 5, rework: 2, waves: 1, cycles: 1, parallel: 4 },
+};
+const LIMIT_MAX = { workstreams: 8, tickets: 12, rework: 5, waves: 3, cycles: 10, parallel: 16 };
+const ROSTER_FILE = join(HOME, 'org.json');
+
+const TERMINAL = new Set(['accepted', 'rejected', 'dropped', 'failed', 'blocked']);
+const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map((x) => String(x).trim()).filter(Boolean);
+const clip = (s, n) => { s = String(s ?? ''); return s.length > n ? `${s.slice(0, n)}…` : s; };
+
+/** Merge a stored roster over the defaults and clamp everything to sane values. */
+export function normalizeRoster(r = {}, accountIds = null) {
+  const out = { roles: {}, limits: {} };
+  for (const id of ROLE_IDS) {
+    const d = DEFAULT_ROSTER.roles[id]; const g = r.roles?.[id] ?? {};
+    out.roles[id] = {
+      accounts: list(g.accounts).filter((a) => /^[\w.-]{1,64}$/.test(a) && (!accountIds || accountIds.includes(a))),
+      harness: typeof g.harness === 'string' && /^[\w-]{1,32}$/.test(g.harness) ? g.harness : d.harness,
+      subagents: Math.max(0, Math.min(8, Math.floor(Number(g.subagents ?? d.subagents)) || 0)),
+    };
+  }
+  for (const [k, d] of Object.entries(DEFAULT_ROSTER.limits)) {
+    const v = Math.floor(Number(r.limits?.[k] ?? d));
+    out.limits[k] = Number.isFinite(v) ? Math.max(k === 'rework' ? 0 : 1, Math.min(LIMIT_MAX[k], v)) : d;
+  }
+  return out;
+}
+
+export function loadRoster() {
+  try { return normalizeRoster(JSON.parse(readFileSync(ROSTER_FILE, 'utf8'))); } catch { return normalizeRoster(); }
+}
+
+/** A reviewer verdict is only an accept if every criterion it scored was met. */
+export function gateReview(v, nCriteria) {
+  if (!v || !['accept', 'revise', 'reject'].includes(v.verdict)) return { verdict: 'revise', score: 0, criteria: [], feedback: 'The review could not be read; resubmit with clearer evidence.' };
+  const criteria = (Array.isArray(v.criteria) ? v.criteria : []).slice(0, 20).map((c, i) => ({ n: Number(c.n) || i + 1, met: c.met === true, note: clip(c.note, 400) }));
+  const score = Math.max(0, Math.min(10, Number(v.score) || 0));
+  let verdict = v.verdict;
+  let feedback = clip(v.feedback, 3000);
+  if (verdict === 'accept' && (criteria.some((c) => !c.met) || (nCriteria && criteria.length < nCriteria))) {
+    verdict = 'revise';
+    feedback = `${feedback}\n(Downgraded to rework: not every acceptance criterion was confirmed met.)`.trim();
+  }
+  return { verdict, score, criteria, feedback };
+}
+
+class Gate {
+  constructor(signal) { this.p = new Promise((r) => { this.resolve = r; signal.addEventListener('abort', () => r({ ok: false, aborted: true }), { once: true }); }); }
+}
+
+export class Org {
+  constructor(swarm) {
+    this.swarm = swarm;
+    this.emit = (ev) => swarm.emit(ev);
+  }
+
+  get settings() { return this.swarm.settings; }
+
+  roster() { return normalizeRoster(loadRoster(), this.swarm.pool.list().map((a) => a.id)); }
+
+  saveRoster(r) {
+    const clean = normalizeRoster(r, this.swarm.pool.list().map((a) => a.id));
+    if (!this.settings.mock) {
+      const tmp = `${ROSTER_FILE}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(clean, null, 2), { mode: 0o600 });
+      renameSync(tmp, ROSTER_FILE);
+    } else this.mockRoster = clean;
+    this.emitRaw({ kind: 'org.roster', roster: clean });
+    return clean;
+  }
+
+  emitRaw(ev) { this.swarm.emitRaw(ev); }
+
+  currentRoster() { return this.settings.mock && this.mockRoster ? this.mockRoster : this.roster(); }
+
+  /** Who is on the team, for prompts: role -> accounts (harness). */
+  teamText(roster) {
+    const accts = this.swarm.pool.list().filter((a) => a.enabled !== false);
+    return ROLE_IDS.map((id) => {
+      const r = roster.roles[id];
+      const who = (r.accounts.length ? accts.filter((a) => r.accounts.includes(a.id)) : accts).map((a) => `${a.id} (${a.harness})`);
+      return `- ${ROLES[id].label}: ${who.length ? who.join(', ') : 'none available'}`;
+    }).join('\n');
+  }
+
+  // ---------- board ----------
+  msg(run, m) {
+    const o = run.org;
+    const msg = { id: `m${++o.mseq}`, t: Date.now(), ...m, text: clip(m.text, 4000) };
+    this.emit({ kind: 'org.msg', runId: run.id, msg });
+    return msg;
+  }
+
+  chat(run, from, text, extra = {}) {
+    const entry = { id: `c${++run.org.cseq}`, t: Date.now(), from, text: String(text ?? ''), ...extra };
+    run.org.chat.push(entry);
+    this.emit({ kind: 'org.chat', runId: run.id, entry });
+    return entry;
+  }
+
+  status(run, phase, text) {
+    run.org.phase = phase;
+    this.emit({ kind: 'org.status', runId: run.id, phase, text: text ?? null, cycle: run.org.cycle });
+  }
+
+  setTicket(run, t, patch = {}) {
+    Object.assign(t, patch, { updated: Date.now() });
+    this.emit({ kind: 'org.ticket', runId: run.id, ticket: t });
+    this.persist(run);
+  }
+
+  setStream(run, s, patch = {}) {
+    Object.assign(s, patch);
+    this.emit({ kind: 'org.stream', runId: run.id, stream: s });
+    this.persist(run);
+  }
+
+  persist(run) {
+    try { writeFileSync(join(run.root, 'org.json'), JSON.stringify({ goal: run.org.goal, cycle: run.org.cycle, streams: run.org.streams, tickets: [...run.org.tickets.values()] }, null, 2)); } catch { /* best effort */ }
+  }
+
+  /** Start one agent in a role: restricted to the role's accounts, falling back to any account. */
+  async call(run, role, spec) {
+    const roster = run.org.roster;
+    const r = roster.roles[role];
+    let pref = r.harness || 'any';
+    let strict = false;
+    if (spec.avoidHarness) {
+      const alt = this.swarm.other(spec.avoidHarness, r.accounts.length ? r.accounts : null);
+      // reviewers must come from another model family whenever one exists; it is the point of the review
+      if (alt !== 'any') { pref = alt; strict = role === 'reviewer'; }
+    }
+    const sub = r.subagents > 0 ? `\nYou may use your harness's own sub-agents (for example Claude Code's Task tool) for up to ${r.subagents} parallel sub-tasks when that clearly speeds the work up; you stay responsible for the result.` : '';
+    const base = { ...spec, role, pref, strict, prompt: `${spec.prompt}${sub}` };
+    let res = await this.swarm.agent(run, { ...base, allow: r.accounts.length ? r.accounts : null });
+    if (!res.ok && r.accounts.length && /no other signed-in account|not found|not in use|no accounts registered|no eligible/.test(res.error ?? '') && !run.abort.signal.aborted) {
+      this.msg(run, { from: 'system', to: role, kind: 'note', text: `No ${ROLES[role].label.toLowerCase()} account from the roster was usable (${res.error}); using any signed-in account.` });
+      res = await this.swarm.agent(run, { ...base, id: `${spec.id}~`, allow: null });
+    }
+    return res;
+  }
+
+  // ---------- public API ----------
+  start({ goal, mode = 'research', independence = 'full' }) {
+    goal = String(goal ?? '').trim();
+    if (!goal) throw new Error('Describe the goal first.');
+    if (!this.swarm.pool.list().length) throw new Error('No accounts registered (try: account add claude).');
+    const run = this.swarm.newRun(goal, 'org', null, mode);
+    this.init(run, goal, independence === 'plan' ? 'plan' : 'full');
+    this.emit({ kind: 'org.start', runId: run.id, goal, mode: run.mode, independence: run.org.independence, roster: run.org.roster });
+    this.chat(run, 'user', goal);
+    this.launch(run);
+    return run;
+  }
+
+  init(run, goal, independence, prior = {}) {
+    run.org = {
+      goal, independence, roster: this.currentRoster(), streams: prior.streams ?? [], tickets: prior.tickets ?? new Map(),
+      chat: prior.chat ?? [], reports: prior.reports ?? [], cycle: prior.cycle ?? 0, tseq: prior.tseq ?? 0, mseq: prior.mseq ?? 0, cseq: prior.cseq ?? 0, sseq: prior.sseq ?? 0, chats: 0, gate: null,
+    };
+    run.followups ??= [];
+  }
+
+  launch(run) {
+    this.drive(run).catch((e) => {
+      this.chat(run, 'director', `The run stopped on an error: ${e.message}`, { error: true });
+      this.swarm.end(run, 'failed', e.message);
+    });
+  }
+
+  /** A user message. While running: forwarded to every later agent and answered by the director. After: starts another cycle. */
+  say(runId, text) {
+    const run = this.swarm.runs.get(runId);
+    if (!run || run.kind !== 'org') throw new Error('No such organisation run.');
+    text = String(text ?? '').trim();
+    if (!text) throw new Error('Empty message.');
+    if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
+    if (!run.org) this.revive(run);
+    if (run.status !== 'running') {
+      this.chat(run, 'user', text);
+      run.abort = new AbortController();
+      run.status = 'running';
+      run.org.roster = this.currentRoster();
+      run.org.goal = `${run.org.goal}\n\nFollow-up from the user: ${text}`;
+      run.org.extraCycle = true;
+      this.emit({ kind: 'org.reopen', runId: run.id });
+      this.launch(run);
+      return { reopened: true };
+    }
+    this.chat(run, 'user', text);
+    if (run.org.gate) { run.org.gate.resolve({ ok: false, note: text }); return { revision: true }; }
+    run.followups.push(text);
+    this.emit({ kind: 'run.instruction', runId: run.id, text });
+    this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
+    return { replied: true };
+  }
+
+  async reply(run, text) {
+    const n = ++run.org.chats;
+    const res = await this.call(run, 'director', {
+      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director',
+      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above (do not start new work yourself). Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false}\n\`\`\``,
+    });
+    const j = res.ok ? extractJson(res.text) : null;
+    this.chat(run, 'director', j?.reply ?? (res.ok ? res.text : `I could not answer just now (${res.error}). Your message was forwarded to the team.`));
+    if (j?.stop === true) this.swarm.stop(run.id);
+  }
+
+  /** Approve or send back the director's plan (independence = plan). */
+  approve(runId, { ok, note = '' }) {
+    const run = this.swarm.runs.get(runId);
+    if (!run?.org?.gate) throw new Error('Nothing is waiting for approval.');
+    if (note) this.chat(run, 'user', note);
+    run.org.gate.resolve({ ok: !!ok, note: String(note ?? '') });
+  }
+
+  /** Human override of a ticket: accept it, or send it back for rework with a note. */
+  override(runId, ticketId, action, note = '') {
+    const run = this.swarm.runs.get(runId);
+    const t = run?.org?.tickets.get(ticketId);
+    if (!t) throw new Error('No such ticket.');
+    if (!['accept', 'revise', 'reject'].includes(action)) throw new Error('Unknown action.');
+    this.msg(run, { from: 'user', to: t.id, kind: 'decision', ticket: t.id, text: `${action}${note ? `: ${note}` : ''}` });
+    if (action === 'accept') { this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' }); return; }
+    if (action === 'reject') { this.setTicket(run, t, { status: 'rejected', override: 'rejected by you' }); return; }
+    if (run.status !== 'running') throw new Error('The run has ended; send a chat message to start another cycle.');
+    if (!TERMINAL.has(t.status)) { t.userNote = note; this.msg(run, { from: 'system', to: t.id, kind: 'note', ticket: t.id, text: 'Your note will be added to the next review.' }); return; }
+    const stream = run.org.streams.find((s) => s.id === t.stream);
+    t.extra = (t.extra ?? 0) + 1;
+    t.userNote = note || 'Rework requested by the user.';
+    this.setTicket(run, t, { status: 'queued', override: null });
+    this.ticket(run, stream, t, t.userNote).catch(() => {});
+  }
+
+  /** Rebuild org state for a run restored from disk, so a chat message can continue it. */
+  revive(run) {
+    const prior = { chat: [], tickets: new Map(), streams: [], reports: [] };
+    let goal = run.task;
+    let independence = 'full';
+    try {
+      for (const line of readFileSync(join(run.root, 'events.jsonl'), 'utf8').trim().split('\n')) {
+        const e = JSON.parse(line);
+        if (e.kind === 'org.chat') prior.chat.push(e.entry);
+        else if (e.kind === 'org.ticket') prior.tickets.set(e.ticket.id, e.ticket);
+        else if (e.kind === 'org.stream') { const i = prior.streams.findIndex((s) => s.id === e.stream.id); if (i >= 0) prior.streams[i] = e.stream; else prior.streams.push(e.stream); }
+        else if (e.kind === 'run.report') prior.reports.push(e.markdown);
+        else if (e.kind === 'org.start') { goal = e.goal; independence = e.independence === 'plan' ? 'plan' : 'full'; }
+        else if (e.kind === 'org.status' && e.cycle) prior.cycle = e.cycle;
+      }
+    } catch { /* nothing on disk */ }
+    prior.tseq = prior.tickets.size; prior.sseq = prior.streams.length; prior.cseq = prior.chat.length; prior.mseq = 100000;
+    this.init(run, goal, independence, prior);
+  }
+
+  // ---------- the organisation at work ----------
+  async drive(run) {
+    const O = run.org;
+    const signal = run.abort.signal;
+    const { limits } = O.roster;
+    const cycles = O.extraCycle ? O.cycle + 1 : limits.cycles;
+    O.extraCycle = false;
+    while (O.cycle < cycles) {
+      O.cycle++;
+      const plan = await this.plan(run);
+      if (signal.aborted) return this.swarm.end(run, 'stopped');
+      if (!plan) return this.swarm.end(run, 'failed', 'the director produced no plan');
+      if (plan.answer && !plan.workstreams.length) { O.cycle--; this.status(run, 'idle', 'Answered'); return this.swarm.end(run, 'done', 'answered'); } // conversation does not use up a cycle
+      if (plan.done || !plan.workstreams.length) { this.status(run, 'done', 'The director judged the goal met.'); return this.swarm.end(run, 'done'); }
+
+      this.status(run, 'working', `${plan.workstreams.length} workstream${plan.workstreams.length > 1 ? 's' : ''} under way`);
+      const streams = plan.workstreams.map((w) => {
+        const s = { id: `S${++O.sseq}`, cycle: O.cycle, title: clip(w.title || 'Workstream', 80), objective: clip(w.objective, 1500), kind: w.kind ?? 'analysis', acceptance: list(w.acceptance).slice(0, 8).map((x) => clip(x, 400)), brief: clip(w.brief, 3000), status: 'planning', summary: '' };
+        O.streams.push(s);
+        this.setStream(run, s);
+        this.msg(run, { from: 'director', to: s.id, kind: 'brief', stream: s.id, text: `${s.title}: ${s.objective}\nAcceptance:\n${s.acceptance.map((a) => `- ${a}`).join('\n')}` });
+        return s;
+      });
+      await Promise.all(streams.map((s) => this.stream(run, s, streams)));
+      if (signal.aborted) return this.swarm.end(run, 'stopped');
+
+      const verdict = await this.report(run, streams);
+      if (signal.aborted) return this.swarm.end(run, 'stopped');
+      if (verdict === 'met') break;
+      if (O.cycle < cycles && O.independence === 'plan') {
+        const ok = await this.checkpoint(run, { kind: 'continue', text: `Cycle ${O.cycle} ended with the goal ${verdict === 'partial' ? 'partly met' : 'not met'}. Start cycle ${O.cycle + 1}?` });
+        if (!ok.ok) break;
+      }
+    }
+    this.status(run, 'done', null);
+    this.swarm.end(run, 'done');
+  }
+
+  async checkpoint(run, card) {
+    const O = run.org;
+    O.gate = new Gate(run.abort.signal);
+    this.status(run, 'waiting', 'Waiting for your approval');
+    this.emit({ kind: 'org.approval', runId: run.id, pending: true, card });
+    const answer = await O.gate.p;
+    O.gate = null;
+    this.emit({ kind: 'org.approval', runId: run.id, pending: false, answer: { ok: answer.ok, note: answer.note ?? '' } });
+    return answer;
+  }
+
+  async plan(run) {
+    const O = run.org;
+    const { limits } = O.roster;
+    let revision = '';
+    for (let round = 1; round <= 4; round++) {
+      this.status(run, 'planning', round === 1 && !O.streams.length ? 'Thinking' : 'The director is planning');
+      const last = O.reports.at(-1);
+      const id = `plan${O.cycle}${round > 1 ? `.${round}` : ''}`;
+      const res = await this.call(run, 'director', {
+        id, title: `Plan cycle ${O.cycle}`, parent: null,
+        prompt: `[[ROLE:org-plan]]\nYou are the director (the orchestrator) of an AI organisation working in this workspace. You own the user's goal: split it into workstreams, each run by a project lead with researchers, engineers and reviewers, and sign off at the end. Do not do the work yourself; inspect the workspace only enough to plan well.\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\nConversation with the user so far:\n${O.chat.slice(-12).map((c) => `${c.from}: ${clip(c.text, 1500)}`).join('\n')}\n\n${this.swarm.memory()}${last ? `This is cycle ${O.cycle}. The previous cycle's report:\n${clip(last, 6000)}\n\nDo not redo accepted work; close the gaps it names.\n\n` : ''}${revision ? `The user sent your previous plan back with this note; revise accordingly:\n${revision}\n\n` : ''}${modeRules(run.mode, 'plan')}Rules: 1 to ${limits.workstreams} workstreams with clear, non-overlapping boundaries (one is right for a small goal). Give each acceptance criteria a reviewer can check: a command and its expected output, a file that must exist, a number to beat, or a question answered with cited evidence. For open research include, across the workstreams, a literature line, an invention line (a new method, prototyped and measured) and a falsification line. For building include tests.\nFirst decide whether the latest user message needs the team at all. Greetings, small talk, and questions you can answer yourself by reading the workspace (what is this, where does it stand, what does X do, what should we do next) do NOT: answer them fully and directly in "reply" (as long as the answer needs, in plain prose, with no plan) and set "mode":"answer" with no workstreams. Only goals that need work done (changes, experiments, research with deliverables, reviews of code) get "mode":"work" and workstreams; when the request is ambiguous, answer and offer what the team could do.\nFor work, start with a short message to the user (what you will do and why, 2-5 sentences). Then ONE JSON block:\n\`\`\`json\n{"mode":"answer|work","reply":"message to the user","done":false,"workstreams":[{"title":"short","objective":"what it must establish or deliver","kind":"research|build|experiment|analysis","acceptance":["checkable criterion"],"brief":"what the lead needs to know"}]}\n\`\`\`\nSet "done": true with no workstreams only if the goal is already met.`,
+      });
+      if (run.abort.signal.aborted) return null;
+      const j = res.ok ? extractJson(res.text) : null;
+      if (!j) { this.chat(run, 'director', `I could not produce a plan: ${res.error ?? 'the reply had no plan in it'}.`, { error: true }); return null; }
+      const plan = { reply: String(j.reply ?? res.text.replace(/```[\s\S]*```/g, '').trim()), done: j.done === true, answer: j.mode === 'answer', workstreams: (Array.isArray(j.workstreams) ? j.workstreams : []).slice(0, limits.workstreams) };
+      if (plan.answer && !plan.workstreams.length) { this.chat(run, 'director', plan.reply); return plan; } // a conversational turn: no plan, no approval
+      this.chat(run, 'director', plan.reply, { plan: plan.workstreams.map((w) => ({ title: w.title, objective: w.objective, kind: w.kind, acceptance: list(w.acceptance) })) });
+      if (O.independence !== 'plan' || plan.done) return plan;
+      const answer = await this.checkpoint(run, { kind: 'plan', text: 'Approve this plan, or reply with what to change.' });
+      if (answer.aborted) return null;
+      if (answer.ok) return plan;
+      revision = answer.note || 'The user did not approve the plan; propose a different one.';
+    }
+    return null;
+  }
+
+  async stream(run, s, siblings) {
+    const O = run.org;
+    const { limits } = O.roster;
+    const signal = run.abort.signal;
+    const others = siblings.filter((x) => x !== s).map((x) => `- ${x.title}: ${x.objective}`).join('\n');
+    const leadId = `lead.${s.id}`;
+    const res = await this.call(run, 'lead', {
+      id: leadId, title: `Lead: ${s.title}`, parent: `plan${O.cycle}`,
+      prompt: `[[ROLE:org-lead]]\nYou are the project lead for workstream ${s.id} "${s.title}" in an AI organisation. The director gave you:\nObjective: ${s.objective}\nAcceptance criteria for the workstream:\n${s.acceptance.map((a) => `- ${a}`).join('\n')}\nBrief: ${s.brief}\n${others ? `Other workstreams (do not overlap with them):\n${others}\n` : ''}\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\n${modeRules(run.mode, 'plan')}Break the workstream into at most ${limits.tickets} tickets. Each ticket has one owner role (researcher for reading, analysis and experiments that answer questions; engineer for building, changing and measuring code), a self-contained brief, acceptance criteria a reviewer from another model family can verify, the deliverable, the workspace files it will modify (tickets that modify the same file never run at the same time; leave it empty when nothing is modified), and deps: keys of tickets that must be accepted first. Prefer independent tickets that run in parallel; add deps only for real ordering. Inspect the workspace briefly if it helps you scope.\nReply with ONLY:\n\`\`\`json\n{"tickets":[{"key":"a","title":"short","role":"researcher|engineer","brief":"","acceptance":["checkable criterion"],"deliverable":"","files":[],"deps":[],"difficulty":"low|medium|high"}]}\n\`\`\``,
+    });
+    if (signal.aborted) return;
+    const j = res.ok ? extractJson(res.text) : null;
+    const specs = (Array.isArray(j?.tickets) ? j.tickets : []).slice(0, limits.tickets);
+    if (!specs.length) { this.setStream(run, s, { status: 'failed', summary: res.error ?? 'the lead wrote no tickets' }); return; }
+    let tickets = this.makeTickets(run, s, specs);
+    this.setStream(run, s, { status: 'active' });
+    this.msg(run, { from: s.id, to: 'team', kind: 'plan', stream: s.id, text: tickets.map((t) => `${t.id} [${t.role}] ${t.title}${t.deps.length ? ` (after ${t.deps.join(', ')})` : ''}`).join('\n') });
+
+    for (let wave = 0; ; wave++) {
+      await this.schedule(run, s, tickets, limits.parallel);
+      if (signal.aborted) return;
+      const mine = [...O.tickets.values()].filter((t) => t.stream === s.id);
+      this.setStream(run, s, { status: 'review' });
+      const canAdd = wave < limits.waves;
+      const rv = await this.call(run, 'lead', {
+        id: `${leadId}.review${wave + 1}`, title: `Review ${s.title}`, parent: leadId,
+        prompt: `[[ROLE:org-lead-review]]\nYou are the project lead for workstream ${s.id} "${s.title}". Review where it stands.\nObjective: ${s.objective}\nAcceptance criteria:\n${s.acceptance.map((a) => `- ${a}`).join('\n')}\n\nTickets:\n${mine.map((t) => this.ticketLine(t)).join('\n')}\n\n${this.swarm.ctx(run)}\n\nDecide whether the workstream meets its acceptance criteria, judging only from accepted work. ${canAdd ? `If there are gaps you can close, add at most ${limits.tickets} follow-up tickets (re-scope rejected tickets with a different approach rather than repeating them).` : 'No more tickets can be added; report honestly.'} Write a summary for the director: what is established, with ticket ids, and what is not.\nReply with ONLY:\n\`\`\`json\n{"verdict":"complete|needs_more|failed","summary":"for the director","followups":[{"key":"a","title":"","role":"researcher|engineer","brief":"","acceptance":[""],"deliverable":"","files":[],"deps":[],"difficulty":"medium"}]}\n\`\`\``,
+      });
+      if (signal.aborted) return;
+      const r = rv.ok ? extractJson(rv.text) : null;
+      const verdict = ['complete', 'needs_more', 'failed'].includes(r?.verdict) ? r.verdict : 'needs_more';
+      const follow = canAdd && verdict === 'needs_more' && Array.isArray(r?.followups) ? r.followups.slice(0, limits.tickets) : [];
+      this.msg(run, { from: s.id, to: 'director', kind: 'review', stream: s.id, text: `${verdict}: ${clip(r?.summary ?? rv.error ?? '', 2000)}` });
+      if (follow.length) {
+        tickets = this.makeTickets(run, s, follow);
+        this.msg(run, { from: s.id, to: 'team', kind: 'plan', stream: s.id, text: `Follow-up wave ${wave + 1}:\n${tickets.map((t) => `${t.id} [${t.role}] ${t.title}`).join('\n')}` });
+        this.setStream(run, s, { status: 'active' });
+        continue;
+      }
+      const accepted = mine.filter((t) => t.status === 'accepted').length;
+      this.setStream(run, s, { status: verdict === 'complete' ? 'complete' : accepted ? 'partial' : 'failed', summary: clip(r?.summary ?? '', 4000) });
+      return;
+    }
+  }
+
+  makeTickets(run, s, specs) {
+    const O = run.org;
+    const keys = new Map();
+    const made = specs.map((sp) => {
+      const t = {
+        id: `T${++O.tseq}`, stream: s.id, cycle: O.cycle, title: clip(sp.title || 'Ticket', 90), role: WORKER_ROLES.includes(sp.role) ? sp.role : 'researcher',
+        brief: clip(sp.brief, 4000), acceptance: list(sp.acceptance).slice(0, 8).map((x) => clip(x, 400)), deliverable: clip(sp.deliverable, 600),
+        files: list(sp.files).slice(0, 30).map((f) => f.replace(/^\.\//, '')), difficulty: ['low', 'medium', 'high'].includes(sp.difficulty) ? sp.difficulty : 'medium',
+        rawDeps: list(sp.deps), deps: [], status: 'queued', attempts: [], score: null, created: Date.now(),
+      };
+      if (!t.acceptance.length) t.acceptance = [t.deliverable ? `Delivers: ${t.deliverable}` : 'The brief is fully addressed with checkable evidence'];
+      if (sp.key) keys.set(String(sp.key), t.id);
+      O.tickets.set(t.id, t);
+      return t;
+    });
+    for (const t of made) {
+      t.deps = t.rawDeps.map((k) => keys.get(k) ?? (O.tickets.has(k) ? k : null)).filter((d) => d && d !== t.id);
+      delete t.rawDeps;
+      this.setTicket(run, t);
+    }
+    return made;
+  }
+
+  /** Run tickets respecting deps, file locks and the per-workstream parallel cap. */
+  async schedule(run, s, tickets, parallel) {
+    const O = run.org;
+    const signal = run.abort.signal;
+    const running = new Map();
+    const locked = new Set();
+    for (;;) {
+      if (signal.aborted) return;
+      for (const t of tickets) {
+        if (t.status !== 'queued' && t.status !== 'waiting') continue;
+        const deps = t.deps.map((d) => O.tickets.get(d)).filter(Boolean);
+        const dead = deps.find((d) => TERMINAL.has(d.status) && d.status !== 'accepted');
+        if (dead) { this.setTicket(run, t, { status: 'dropped', note: `${dead.id} was not accepted` }); this.msg(run, { from: s.id, to: t.id, kind: 'decision', ticket: t.id, text: `Dropped: depends on ${dead.id}, which was ${dead.status}.` }); continue; }
+        if (!deps.every((d) => d.status === 'accepted')) { if (t.status !== 'waiting') this.setTicket(run, t, { status: 'waiting' }); continue; }
+        if (t.files.some((f) => locked.has(f)) || running.size >= parallel) continue;
+        t.files.forEach((f) => locked.add(f));
+        running.set(t.id, this.ticket(run, s, t).catch((e) => this.setTicket(run, t, { status: 'failed', note: e.message })).finally(() => { t.files.forEach((f) => locked.delete(f)); running.delete(t.id); }));
+      }
+      if (!running.size) {
+        // anything still waiting has a cycle or a dependency outside this wave that will never be accepted
+        for (const t of tickets) if (t.status === 'waiting' || t.status === 'queued') this.setTicket(run, t, { status: 'dropped', note: 'its dependencies can never be met' });
+        return;
+      }
+      await Promise.race(running.values());
+    }
+  }
+
+  /** Work a ticket: worker submits, a reviewer from another family accepts, asks for rework, or rejects. */
+  async ticket(run, s, t, note = '') {
+    const O = run.org;
+    const { limits } = O.roster;
+    const signal = run.abort.signal;
+    const dir = join(run.root, 'tickets', t.id);
+    mkdirSync(dir, { recursive: true });
+    const maxAttempts = limits.rework + 1 + (t.extra ?? 0);
+    let feedback = note;
+    while (t.attempts.length < maxAttempts) {
+      if (signal.aborted || (t.attempts.length && TERMINAL.has(t.status))) return; // you decided it while it was being reworked
+      const n = t.attempts.length + 1;
+      const prev = t.attempts.at(-1);
+      const wid = `${t.id}.a${n}`;
+      this.setTicket(run, t, { status: n > 1 ? 'rework' : 'working' });
+      this.msg(run, { from: s.id, to: wid, kind: n > 1 ? 'feedback' : 'brief', ticket: t.id, text: n > 1 ? `Attempt ${n}. ${feedback}` : t.brief });
+      const work = await this.call(run, t.role, {
+        id: wid, title: `${t.id} ${t.title}${n > 1 ? ` (attempt ${n})` : ''}`, parent: `lead.${s.id}`,
+        // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
+        avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
+      });
+      if (signal.aborted) return;
+      const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};
+      const j = work.ok ? extractJson(work.text) : null;
+      const attempt = {
+        n, agent: rec.id ?? wid, account: rec.account, harness: rec.harness, ok: work.ok,
+        summary: clip(j?.summary ?? (work.ok ? work.text : work.error), 3000), artifacts: list(j?.artifacts).slice(0, 20),
+        evidence: (Array.isArray(j?.evidence) ? j.evidence : []).slice(0, 20).map((e) => ({ claim: clip(e.claim, 400), source: clip(e.source, 400) })), review: null,
+      };
+      t.attempts.push(attempt);
+      if (TERMINAL.has(t.status)) { this.setTicket(run, t); return; } // you accepted or rejected it while it ran
+      if (!work.ok) { this.setTicket(run, t, { status: 'failed', note: work.error }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Failed: ${work.error}` }); return; }
+      if (j?.status === 'blocked') { this.setTicket(run, t, { status: 'blocked', note: clip(j.blocker, 600) }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Blocked: ${j.blocker ?? ''}` }); return; }
+      this.msg(run, { from: wid, to: 'review', kind: 'submission', ticket: t.id, text: attempt.summary });
+
+      this.setTicket(run, t, { status: 'review' });
+      const userNote = t.userNote; t.userNote = null;
+      const rid = `${t.id}.r${n}`;
+      const rv = await this.call(run, 'reviewer', {
+        id: rid, title: `Review ${t.id}${n > 1 ? ` (attempt ${n})` : ''}`, parent: wid, avoidHarness: attempt.harness,
+        prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, from a different model family than the author. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxAttempts}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked"}],"feedback":"specific instructions for the author"}\n\`\`\``,
+      });
+      if (signal.aborted) return;
+      const rrec = run.agents.get(rid) ?? run.agents.get(`${rid}~`) ?? {};
+      const g = rv.ok ? gateReview(extractJson(rv.text), t.acceptance.length) : { verdict: 'revise', score: 0, criteria: [], feedback: `Review failed (${rv.error}); resubmit.` };
+      attempt.review = { ...g, agent: rrec.id ?? rid, account: rrec.account, harness: rrec.harness };
+      t.score = g.score;
+      this.msg(run, { from: rid, to: wid, kind: 'review', ticket: t.id, verdict: g.verdict, text: `${g.verdict} (${g.score}/10). ${g.feedback}` });
+      if (TERMINAL.has(t.status) && t.status !== 'review') return;
+      if (g.verdict === 'accept') { this.setTicket(run, t, { status: 'accepted' }); return; }
+      if (g.verdict === 'reject') { this.setTicket(run, t, { status: 'rejected', note: clip(g.feedback, 600) }); this.msg(run, { from: rid, to: s.id, kind: 'decision', ticket: t.id, text: `Rejected ${t.id}; escalated to the lead.` }); return; }
+      feedback = g.feedback;
+      this.setTicket(run, t);
+    }
+    this.setTicket(run, t, { status: 'rejected', note: `Out of rework attempts (${maxAttempts}).` });
+    this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} used all ${maxAttempts} attempts without acceptance; escalated to the lead.` });
+  }
+
+  ticketLine(t) {
+    const last = t.attempts.at(-1);
+    return `- ${t.id} [${t.role}] ${t.title}: ${t.status}${t.score != null ? `, review score ${t.score}/10` : ''}, ${t.attempts.length} attempt(s)${t.note ? ` (${clip(t.note, 200)})` : ''}\n  result: ${clip(last?.summary ?? '', 700)}${last?.review?.feedback && t.status !== 'accepted' ? `\n  reviewer: ${clip(last.review.feedback, 400)}` : ''}`;
+  }
+
+  ledger(run) {
+    const O = run.org;
+    return O.streams.filter((s) => s.cycle === O.cycle).map((s) => `${s.id} ${s.title}: ${s.status}\n${[...O.tickets.values()].filter((t) => t.stream === s.id).map((t) => this.ticketLine(t)).join('\n')}`).join('\n\n') || '(no workstreams yet)';
+  }
+
+  async report(run, streams) {
+    const O = run.org;
+    this.status(run, 'reporting', 'The director is writing the report');
+    const res = await this.call(run, 'director', {
+      id: `report${O.cycle}`, title: `Report cycle ${O.cycle}`, parent: `plan${O.cycle}`,
+      prompt: `[[ROLE:org-report]]\nYou are the director. Your organisation finished cycle ${O.cycle} on the user's goal. Sign off: write the report to the user.\n${this.swarm.ctx(run)}\n\nWorkstreams and their leads' reviews:\n${streams.map((s) => `${s.id} ${s.title} (${s.status}): ${s.summary}`).join('\n')}\n\nTicket ledger (only accepted tickets passed independent review):\n${this.ledger(run)}\n\n${modeRules(run.mode, 'synth')}Write Markdown for the user: lead with what was achieved and independently accepted, with ticket ids and the key numbers or sources; then what was rejected and why (dead ends); then open problems and the best next steps. Be plain and honest; do not present unaccepted work as a result.\nAfter the report add ONE JSON block:\n\`\`\`json\n{"verdict":"met|partial|not_met","next":["most valuable next step"]}\n\`\`\``,
+    });
+    const j = res.ok ? extractJson(res.text) : null;
+    const md = res.ok ? res.text.replace(/```json\s*\{[\s\S]*?"verdict"[\s\S]*?```\s*$/m, '').trim() : `# Report (the director could not write it)\n\n${res.error ?? ''}\n\n${this.ledger(run)}`;
+    O.reports.push(md);
+    run.report = md;
+    try { writeFileSync(join(run.root, 'REPORT.md'), md); } catch { /* best effort */ }
+    this.emit({ kind: 'run.report', runId: run.id, markdown: md, path: join(run.root, 'REPORT.md'), meta: [], next: list(j?.next) });
+    const verdict = ['met', 'partial', 'not_met'].includes(j?.verdict) ? j.verdict : 'partial';
+    this.chat(run, 'director', md, { report: true, verdict, cycle: O.cycle });
+    return verdict;
+  }
+}
+
+export const rosterFileExists = () => existsSync(ROSTER_FILE);

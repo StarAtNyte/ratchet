@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Organisation mode
+- New main page: a three-pane workspace where you chat with a director that runs an organisation of agents. On the left are chats, the work tree and files; the centre holds the conversation with foldable org activity; the right has Ticket, Board, Team, Files and Report tabs. The previous dashboard moved to `/classic`.
+- Roles: the director plans workstreams and signs off, project leads write tickets with acceptance criteria and review their workstream, researchers and engineers do the work, and reviewers from another model family accept it, send it back for rework or reject it.
+- Ticket state machine with capped rework. The last attempt is rotated to another harness, and rejections escalate to the lead for re-scoping. Dependencies, file locks and drop-on-failed-dependency rules apply.
+- Team roster (`~/.ratchet/org.json`): which accounts play each role, preferred harness, internal sub-agents, and limits on workstreams, tickets, rework, waves, cycles and parallelism.
+- Human in the loop: plan approval (Independence: Approve plans), messages forwarded to the team with a director reply, ticket overrides, and follow-ups that start another cycle, including on interrupted runs.
+- Harness detection: CLIs on PATH and in common install folders, wrapper scripts such as `claude2` (resolved to their config folder), extra config folders such as `~/.codex-account-2`, and binaries outside PATH such as OpenCode. Logins are registered on first start, and a Harnesses dialog connects, signs in, checks, toggles and removes accounts.
+- Optimiser (`opt`), following NVIDIA cuOpt's algorithm-discovery skill and recent results (AlphaEvolve, ShinkaEvolve, METR and Stanford kernel work, Sakana's reward-hacking post-mortem): the baseline runs several times to measure noise and only gains beyond it count; apparent wins are re-run before they are accepted; each candidate states a hypothesis and prediction and gets a supported, contradicted or unresolved verdict; a reviewer from another model family audits every would-be champion's diff for hard-coding, special-cased inputs and timing tricks, with extra scrutiny for implausibly large jumps; a plateau switches candidates to new approaches; equally good but clearly shorter code wins; a reflection agent keeps `opt/insights.md`; every experiment gets a folder with its report and diff; the final report compares development and held-out scores. New `ratchet.json` keys: `baselineRuns`, `confirmRuns`, `minGain`, `audit`, `plateau`, `simplify`, `reflectEvery`, `suspectGain`.
+- Main page: workspace switcher in the top bar; the sidebar lists the current workspace's chats, each opening into its live swarm; monochrome styling with line icons.
+- Redesigned main page: workspaces with their chats in the sidebar (`/api/workspaces`, `dir forget`), a live swarm tree, a chat with checklist steps per ticket and a live agent strip, and a side panel that opens on demand. Switching workspace loads that workspace's earlier chats.
+- Resizable columns and left-pane sections, remembered per browser. Workspace picker in the main page. Larger file tree with icons. Neutral palette shared with the classic view.
+- `org` and `team` terminal commands; read-only workspace file API restricted to the workspace.
+
 ## 1.0.0
 
 First production release.

@@ -26,8 +26,9 @@ export class Archive {
     const key = `${e.island}:${e.family}`;
     const cur = this.cells.get(key);
     if (!cur || this.better(e.score, cur.score)) this.cells.set(key, e);
-    const accept = e.accepted !== false;
-    if (accept && (!this.champion || this.better(e.score, this.champion.score))) { this.champion = e; e.champion = true; return true; }
+    // the caller may decide acceptance itself (noise margin, simplicity, audit); otherwise strictly better wins
+    const accept = e.accepted === true || (e.accepted == null && (!this.champion || this.better(e.score, this.champion.score)));
+    if (accept) { this.champion = e; e.champion = true; return true; }
     return false;
   }
 

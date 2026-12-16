@@ -9,16 +9,18 @@ import { TEMPLATE } from './optimizer.mjs';
 import { MODES, MODE_IDS, parseMode } from './modes.mjs';
 import { writeFileSync } from 'node:fs';
 
-export const COMMANDS = ['help', 'program', 'scores', 'run', 'modes', 'research', 'math', 'score', 'build', 'follow', 'resume', 'opt', 'kernel', 'forge', 'dir', 'accounts', 'account', 'runs', 'stop', 'report', 'mode', 'set', 'clear'];
+export const COMMANDS = ['help', 'org', 'team', 'program', 'scores', 'run', 'modes', 'research', 'math', 'score', 'build', 'follow', 'resume', 'opt', 'kernel', 'forge', 'dir', 'accounts', 'account', 'runs', 'stop', 'report', 'mode', 'set', 'clear'];
 
 const HELP = [
+  ['org [-m mode] [--approve] <goal>', 'start an organisation run: director, leads, researchers, engineers, reviewers'],
+  ['team', 'show which accounts play each organisation role'],
   ['run <task>', 'launch a research swarm'],
   ['follow <instruction>', 'queue an instruction for the active swarm’s next agent turns'],
   ['cd [path]', 'change the current workspace directory'],
   ['<command>', 'run a non-interactive shell command in the workspace'],
   ['kernel list | check <task> | run <task> [task...]', 'run kernel optimization campaigns'],
   ['opt init|start [goal]|apply', 'evolutionary optimise loop on ratchet.json (archive, ratchet, holdout)'],
-  ['dir [path|n]', 'show/change workspace (also: click the path in the header); dir recent, dir mk <path>'],
+  ['dir [path|n]', 'show/change workspace (also: the Workspaces list on the left); dir recent, dir mk <path>, dir forget <path>'],
   ['accounts', 'list the account pool'],
   ['account add <claude|codex|antigravity>', 'create an isolated account slot and show how to log in'],
   ['account login <id>', 'run the login flow for an account'],
@@ -40,13 +42,27 @@ const HELP = [
 ];
 
 /** Execute one terminal line. `say(text, cls)` writes to the web terminal. */
-export async function execCommand(line, { say, swarm, pool, settings, optimizer, applyCpuLimit, forge, remember, signal }) {
+export async function execCommand(line, { say, swarm, pool, settings, optimizer, applyCpuLimit, forge, remember, signal, org }) {
   const text = line.trim();
   if (!text) return;
   const [cmd, ...rest] = text.split(/\s+/);
   const arg = rest.join(' ');
 
   switch (cmd) {
+    case 'org': {
+      if (!org) return say('organisation mode is not available here', 'err');
+      const approve = /(^|\s)--approve(\s|$)/.test(arg);
+      const { mode, task: goal } = parseMode(arg.replace(/(^|\s)--approve(\s|$)/, ' ').trim());
+      if (!goal) return say('usage: org [-m mode] [--approve] <goal>', 'err');
+      const r = org.start({ goal, mode, independence: approve ? 'plan' : 'full' });
+      return say(`organisation run ${r.id} started (${mode}${approve ? ', waiting for your plan approval' : ''}); follow it on the main page`, 'ok');
+    }
+    case 'team': {
+      if (!org) return say('organisation mode is not available here', 'err');
+      const r = org.currentRoster();
+      for (const [role, v] of Object.entries(r.roles)) say(`${role.padEnd(11)} ${v.accounts.length ? v.accounts.join(', ') : 'any account'} · prefers ${v.harness}${v.subagents ? ` · ${v.subagents} sub-agents` : ''}`);
+      return say(`limits: ${Object.entries(r.limits).map(([k, v]) => `${k} ${v}`).join(', ')}`, 'dim');
+    }
     case 'help':
       HELP.forEach(([c, d]) => say(`  ${c.padEnd(28)} ${d}`, 'dim'));
       return;
@@ -88,6 +104,12 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
     case 'cd':
     case 'dir': {
       if (cmd === 'dir' && rest[0] === 'recent') { settings.recent.forEach((d, i) => say(`  ${i + 1}  ${d}`, 'dim')); return; }
+      if (cmd === 'dir' && rest[0] === 'forget') {
+        const d = resolve(rest.slice(1).join(' ').replace(/^~(?=$|\/)/, homedir()));
+        if (d === settings.dir) return say('that is the current workspace; switch to another one first', 'err');
+        remember?.(null, d); swarm.emit({ kind: 'settings', settings: { ...settings } });
+        return say(`removed ${d} from the list (its files are untouched)`, 'ok');
+      }
       if (arg || cmd === 'cd') {
         const make = cmd === 'dir' && rest[0] === 'mk';
         const dest = arg.replace(/^(?:"([^"]*)"|'([^']*)')$/, (_, a, b) => a ?? b);
@@ -98,6 +120,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
         settings.dir = p;
         remember?.(p);
         swarm.emit({ kind: 'settings', settings: { ...settings } });
+        swarm.restore?.(20); // show this workspace's earlier chats
         if ([...swarm.runs.values()].some((r) => r.status === 'running')) say('active runs keep their old folder; new runs use this one', 'warn');
       }
       say(settings.dir, 'ok');
@@ -124,7 +147,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
       if (sub === 'enable' || sub === 'disable') {
         return say(pool.setEnabled(a1, sub === 'enable') ? `${a1} ${sub === 'enable' ? 'included in' : 'excluded from'} new assignments` : `no such account: ${a1}`, 'dim');
       }
-      if (sub === 'rm') return say(pool.remove(a1) ? `removed ${a1}` : `no such account: ${a1}`, pool.get(a1) ? 'ok' : 'err');
+      if (sub === 'rm') { const ok = pool.remove(a1); return say(ok ? `removed ${a1}` : `no such account: ${a1}`, ok ? 'ok' : 'err'); }
       if (sub === 'login') {
         const a = pool.get(a1);
         if (!a) return say(`no such account: ${a1}`, 'err');

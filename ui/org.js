@@ -1,0 +1,964 @@
+// Ratchet · organisation workspace. State is rebuilt from the server's event stream; every view re-renders from it.
+const $ = (s, r = document) => r.querySelector(s);
+const token = new URLSearchParams(location.search).get('t') ?? '';
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const ago = (t) => { if (!t) return ''; const s = (Date.now() - t) / 1000; return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : s < 86400 * 30 ? `${Math.floor(s / 86400)}d` : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+const dur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; };
+const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n ?? 0));
+const fmtSize = (n) => (n == null ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} KB` : `${n} B`);
+const HCOLOR = (hn) => `var(--harness-${['claude', 'codex', 'antigravity'].includes(hn) ? hn : 'other'})`;
+const RCOLOR = (r) => `var(--role-${r})`;
+const ROLE_LABEL = { director: 'Director', lead: 'Lead', researcher: 'Researcher', engineer: 'Engineer', reviewer: 'Reviewer' };
+const base = (p) => String(p ?? '').replace(/\/+$/, '').split('/').pop() || p;
+const dirOf = (root) => (root ? String(root).replace(/\/\.ratchet\/runs\/[^/]+\/?$/, '') : null);
+const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
+const stored = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+
+const S = {
+  hellos: 0, settings: {}, modes: [], accounts: new Map(), runs: new Map(), order: [],
+  current: localStorage.getItem('ratchet.org.current') || null, ticket: null, tab: 'board', panel: false,
+  roster: null, rosterDraft: null, roles: {}, harnesses: [],
+  logins: {}, dialog: null,
+  files: new Map(), fopen: new Set(['']), ftabs: [], factive: null, fcache: new Map(),
+  openGroups: new Set(), toastT: null,
+  spaces: [], filesShut: stored('ratchet.org.filesShut', false),
+  tree: new Map(), // explicit expand/collapse per swarm-tree node; otherwise live nodes open, finished ones fold
+};
+
+function blankRun(id) {
+  return { id, task: '', kind: 'research', mode: 'research', status: 'running', t: Date.now(), dir: null, org: false, chat: [], msgs: [], tickets: new Map(), streams: new Map(), agents: new Map(), phase: null, phaseText: null, approval: null, report: null, usage: { tokens: 0, cost: 0 }, independence: 'full' };
+}
+const run = (id) => { if (!S.runs.has(id)) { S.runs.set(id, blankRun(id)); S.order.push(id); } return S.runs.get(id); };
+const cur = () => (S.current ? S.runs.get(S.current) : null);
+
+// ---------- events ----------
+function onEvent(e) {
+  switch (e.kind) {
+    case 'hello':
+      if (S.hellos++) { S.runs.clear(); S.order = []; S.accounts.clear(); }
+      S.settings = e.settings ?? {}; S.modes = e.modes ?? [];
+      if (S.hellos === 1) setTimeout(firstRunSetup, 1200); // after the account list has arrived
+      fillModes(); loadSpaces(); break;
+    case 'run.start': { const r = run(e.runId); Object.assign(r, { task: e.task, mode: e.mode ?? r.mode, status: 'running', t: e.t ?? r.t, dir: e.dir ?? dirOf(e.root) ?? r.dir }); break; }
+    case 'run.end': { const r = run(e.runId); r.status = e.status; r.endNote = e.note; r.t1 = e.t ?? Date.now(); if (r.approval) r.approval = null; break; }
+    case 'org.start': { const r = run(e.runId); Object.assign(r, { org: true, kind: 'org', goal: e.goal, mode: e.mode, independence: e.independence }); if (!e.restored) loadSpaces(); break; }
+    case 'org.reopen': { const r = run(e.runId); r.status = 'running'; break; }
+    case 'org.chat': { const r = run(e.runId); r.org = true; r.kind = 'org'; if (!r.chat.some((c) => c.id === e.entry.id && c.t === e.entry.t)) r.chat.push(e.entry); break; }
+    case 'org.msg': run(e.runId).msgs.push(e.msg); break;
+    case 'org.ticket': run(e.runId).tickets.set(e.ticket.id, e.ticket); break;
+    case 'org.stream': run(e.runId).streams.set(e.stream.id, e.stream); break;
+    case 'org.status': { const r = run(e.runId); r.phase = e.phase; r.phaseText = e.text; break; }
+    case 'org.approval': run(e.runId).approval = e.pending ? e.card : null; break;
+    case 'org.roster': S.roster = e.roster; if (!S.rosterDirty) S.rosterDraft = structuredClone(e.roster); break;
+    case 'run.report': run(e.runId).report = e.markdown; break;
+    case 'agent.start': { const r = run(e.runId); r.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent, account: e.account, harness: e.harness, status: e.restored ? 'done' : 'running', logs: [], tools: 0, t: e.t ?? Date.now() }); break; }
+    case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) Object.assign(a, { account: e.account, harness: e.harness }); break; }
+    case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text }); if (a.logs.length > 120) a.logs.splice(0, a.logs.length - 120); } break; }
+    case 'agent.end': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.status = e.ok ? 'done' : 'failed'; a.error = e.error; a.t1 = e.t ?? Date.now(); } break; }
+    case 'agent.usage': { const r = run(e.runId); r.usage = { tokens: e.runTokens, cost: e.runCost }; break; }
+    case 'account': S.accounts.set(e.account.id, e.account); if (S.dialog?.kind === 'harness') S.dialog.render(); break;
+    case 'settings': {
+      const moved = S.settings.dir !== e.settings.dir;
+      S.settings = e.settings;
+      if (moved) { S.files.clear(); S.fopen = new Set(['']); S.ftabs = []; S.factive = null; S.fcache.clear(); loadDir(''); }
+      loadSpaces();
+      break;
+    }
+    case 'login': {
+      const L = (S.logins[e.id] = e.reset ? { text: '', url: null, done: false } : (S.logins[e.id] ?? { text: '', url: null, done: false }));
+      if (e.text && !(e.reset && e.text === 'starting sign-in…')) L.text = `${L.text}${e.text}\n`.slice(-4000);
+      if (e.url) L.url = e.url;
+      if (e.done) { L.done = true; L.ok = e.ok; }
+      if (S.dialog?.kind === 'harness') S.dialog.render();
+      break;
+    }
+    case 'account.remove': S.accounts.delete(e.id); if (S.dialog?.kind === 'harness') S.dialog.render(); break;
+    default: return;
+  }
+  if (!S.current && e.kind === 'org.start' && !e.restored) S.current = e.runId;
+  schedule();
+}
+
+let pending = false;
+function schedule() { if (pending) return; pending = true; requestAnimationFrame(() => { pending = false; render(); }); }
+setInterval(() => { if (cur()?.status === 'running') schedule(); }, 1000); // live timers
+
+function connect() {
+  const es = new EventSource(`/api/events?t=${encodeURIComponent(token)}`);
+  es.onopen = () => { const c = $('#conn'); c.textContent = ''; c.title = 'Connected'; c.className = 'chip ok'; };
+  es.onerror = () => { const c = $('#conn'); c.textContent = 'Reconnecting'; c.className = 'chip bad'; };
+  es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (err) { console.error(err); } };
+}
+
+// ---------- api ----------
+async function call(method, u, body) {
+  const r = await fetch(u + (method === 'GET' ? `${u.includes('?') ? '&' : '?'}t=${encodeURIComponent(token)}` : ''), { method, headers: { 'x-ratchet-token': token, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 204) return null;
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `${r.status} ${r.statusText}`);
+  return j;
+}
+function toast(text, bad = true) {
+  let t = $('#toast');
+  if (!t) { t = h('div', '', ''); t.id = 'toast'; document.body.append(t); }
+  t.textContent = text; t.style.color = bad ? 'var(--bad)' : 'var(--text)'; t.hidden = false;
+  clearTimeout(S.toastT); S.toastT = setTimeout(() => { t.hidden = true; }, 4500);
+}
+
+// ---------- markdown (escaped first; only a safe subset is turned into tags) ----------
+function inline(s, tickets) {
+  const codes = [];
+  s = String(s).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  s = esc(s)
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<em>$2</em>')
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  if (tickets) s = s.replace(/\b(T\d{1,4})\b(?![^<]*<\/a>)/g, (m) => (tickets.has(m) ? `<button type="button" class="cite" data-ticket="${m}">${m}</button>` : m));
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[i])}</code>`);
+}
+function md(src, tickets) {
+  const L = String(src ?? '').replace(/\r/g, '').split('\n'); const out = []; let i = 0;
+  const block = /^(```|#{1,6}\s|\s*[-*+]\s+|\s*\d+[.)]\s+|>)/;
+  while (i < L.length) {
+    const l = L[i];
+    if (/^```/.test(l)) { const lang = l.slice(3).trim().split(/\s/)[0] || 'code'; const b = []; i++; while (i < L.length && !/^```/.test(L[i])) b.push(L[i++]); i++; out.push(`<div class="codeblk"><div class="cbh"><span>${esc(lang)}</span><button type="button" class="cbcopy" title="Copy" aria-label="Copy code">${typeof IC === 'undefined' ? 'copy' : IC.copy}</button></div><pre><code>${esc(b.join('\n'))}</code></pre></div>`); continue; }
+    if (/^#{1,6}\s/.test(l)) { const n = Math.min(3, l.match(/^#+/)[0].length); out.push(`<h${n}>${inline(l.replace(/^#+\s*/, ''), tickets)}</h${n}>`); i++; continue; }
+    if (/^\s*[-*+]\s+/.test(l)) { const it = []; while (i < L.length && /^\s*[-*+]\s+/.test(L[i])) it.push(L[i++].replace(/^\s*[-*+]\s+/, '')); out.push(`<ul>${it.map((x) => `<li>${inline(x, tickets)}</li>`).join('')}</ul>`); continue; }
+    if (/^\s*\d+[.)]\s+/.test(l)) { const it = []; while (i < L.length && /^\s*\d+[.)]\s+/.test(L[i])) it.push(L[i++].replace(/^\s*\d+[.)]\s+/, '')); out.push(`<ol>${it.map((x) => `<li>${inline(x, tickets)}</li>`).join('')}</ol>`); continue; }
+    if (/^>/.test(l)) { const b = []; while (i < L.length && /^>/.test(L[i])) b.push(L[i++].replace(/^>\s?/, '')); out.push(`<blockquote>${inline(b.join(' '), tickets)}</blockquote>`); continue; }
+    if (!l.trim()) { i++; continue; }
+    const p = []; while (i < L.length && L[i].trim() && !block.test(L[i])) p.push(L[i++]);
+    out.push(`<p>${inline(p.join('\n'), tickets).replace(/\n/g, '<br>')}</p>`);
+  }
+  return out.join('');
+}
+
+// ---------- render ----------
+function render() {
+  const r = cur();
+  // one shared animation phase, so pulsing dots and shimmering text do not restart on every re-render
+  document.documentElement.style.setProperty('--phase', `-${Math.round(performance.now() % 1800)}ms`);
+  document.body.classList.toggle('busy', [...S.runs.values()].some((x) => x.status === 'running'));
+  document.body.classList.toggle('rp', S.panel);
+  $('#mockChip').hidden = !S.settings.mock;
+  const ws = S.spaces.find((w) => w.dir === S.settings.dir);
+  $('#wsBtn').innerHTML = `<span class="ic">${IC.grid}</span><span class="nm">${esc(ws?.name ?? base(S.settings.dir) ?? '')}</span><span class="cv">${IC.down}</span>`;
+  $('#wsBtn').title = `${S.settings.dir ?? ''} · switch workspace`;
+  const m = $('#meters');
+  m.innerHTML = r ? `<div><dt>Agents</dt><dd>${[...r.agents.values()].filter((a) => a.status === 'running').length} live / ${r.agents.size}</dd></div><div><dt>Tokens</dt><dd>${fmtTok(r.usage.tokens)}</dd></div><div><dt>Cost</dt><dd>$${(r.usage.cost ?? 0).toFixed(2)}</dd></div>` : '';
+  for (const b of document.querySelectorAll('[data-open]')) b.setAttribute('aria-pressed', String(S.panel && S.tab === b.dataset.open));
+  renderChatTree(); renderRunbar(); renderThread(); renderComposer();
+  if (S.panel) { renderTabs(); renderPanel(); }
+}
+
+// ---------- workspaces (top switcher) and the current workspace's chats with their swarms ----------
+async function loadSpaces() {
+  try {
+    const j = await call('GET', '/api/workspaces');
+    S.spaces = j.workspaces; S.home = S.home ?? j.home;
+    schedule();
+  } catch { /* offline: the stream reconnects and asks again */ }
+}
+function chatsOf(dir) {
+  const byId = new Map();
+  for (const c of S.spaces.find((w) => w.dir === dir)?.chats ?? []) byId.set(c.id, { id: c.id, title: c.task, t: c.t, status: null });
+  for (const r of S.runs.values()) if (r.org && r.dir === dir) byId.set(r.id, { id: r.id, title: r.goal ?? r.task, t: r.t, status: r.approval ? 'waiting' : r.status });
+  return [...byId.values()].sort((a, b) => b.t - a.t);
+}
+async function useSpace(dir) {
+  if (dir === S.settings.dir) return true;
+  try { await cmd(`dir ${dir}`); return true; } catch (e) { toast(e.message); return false; }
+}
+async function newChat(dir = S.settings.dir) { select(null); await useSpace(dir); $('#input').focus(); }
+
+// line icons (1.5px strokes, 16px grid)
+const I = (d, extra = '') => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${extra}>${d}</svg>`;
+const IC = {
+  chev: I('<path d="M6 4l4 4-4 4"/>'),
+  down: I('<path d="M4.5 6.5L8 10l3.5-3.5"/>'),
+  plus: I('<path d="M8 3.5v9M3.5 8h9"/>'),
+  x: I('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+  check: I('<path d="M3.5 8.5l3 3 6-7"/>'),
+  grid: I('<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/>'),
+  board: I('<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11M10 2.5v11"/>'),
+  team: I('<circle cx="6" cy="5.5" r="2.2"/><path d="M2 13c.4-2.2 2-3.5 4-3.5s3.6 1.3 4 3.5"/><path d="M10.5 3.5a2 2 0 010 4M12 9.8c1.1.5 1.8 1.6 2 3.2"/>'),
+  report: I('<path d="M4 1.8h5.2L12.5 5v8.2c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V2.8c0-.6.4-1 1-1z"/><path d="M9 1.8V5h3.5M5.5 8.5h5M5.5 11h3.5"/>'),
+  plug: I('<path d="M5.5 1.8v3M10.5 1.8v3M4 4.8h8v2.5a4 4 0 01-8 0V4.8zM8 11.3v3"/>'),
+  classic: I('<path d="M2 4h12M2 8h12M2 12h7"/>'),
+  copy: I('<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5c0-.6-.4-1-1-1H3.5c-.6 0-1 .4-1 1V10c0 .6.4 1 1 1H5"/>'),
+  refresh: I('<path d="M13 8a5 5 0 11-1.5-3.6M13 2.5v3h-3"/>'),
+  folder: I('<path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"/>'),
+  open: I('<path d="M2 5V3.5C2 2.7 2.7 2 3.5 2h3l1.5 1.5h4.5c.8 0 1.5.7 1.5 1.5V6M1.5 7h13l-1.3 6.2c-.1.5-.5.8-1 .8H3.8c-.5 0-.9-.3-1-.8L1.5 7z"/>'),
+  term: I('<path d="M3 5l3 3-3 3M8 11h5"/>'),
+};
+
+function wsMenu() {
+  const old = $('.menu'); if (old) { old.remove(); return; }
+  const m = h('div', 'menu'); m.setAttribute('role', 'menu');
+  m.append(h('div', 'msect', 'Workspaces'));
+  for (const w of S.spaces) {
+    const b = h('button', `mi${w.dir === S.settings.dir ? ' on' : ''}`, `<span class="ic">${IC.folder}</span><span class="nm">${esc(w.name)}</span><span class="pth">${esc(home(w.dir))}</span><span class="n">${w.chats.length || ''}</span>${w.dir === S.settings.dir ? `<span class="ck">${IC.check}</span>` : ''}`);
+    b.type = 'button'; b.setAttribute('role', 'menuitem');
+    b.onclick = async () => { m.remove(); if (w.dir !== S.settings.dir) { select(null); await useSpace(w.dir); } };
+    m.append(b);
+  }
+  m.append(h('div', 'msep'));
+  const open = h('button', 'mi', `<span class="ic">${IC.open}</span><span class="nm">Open folder…</span>`); open.type = 'button';
+  open.onclick = () => { m.remove(); openWorkspace(); };
+  m.append(open);
+  const cur = S.spaces.find((w) => w.dir === S.settings.dir);
+  if (S.spaces.length > 1) {
+    const forget = h('button', 'mi dim', `<span class="ic">${IC.x}</span><span class="nm">Remove other workspaces from this list…</span>`); forget.type = 'button';
+    forget.onclick = () => { m.remove(); for (const w of S.spaces) if (w !== cur) cmd(`dir forget ${w.dir}`).catch(() => {}); };
+    m.append(forget);
+  }
+  document.body.append(m);
+  const r = $('#wsBtn').getBoundingClientRect();
+  m.style.left = `${Math.max(8, r.left + r.width / 2 - 170)}px`; m.style.top = `${r.bottom + 6}px`;
+  setTimeout(() => document.addEventListener('pointerdown', (e) => { if (!m.contains(e.target) && e.target.closest('#wsBtn') == null) m.remove(); }, { once: true }), 0);
+}
+
+function select(id) {
+  S.current = id; S.ticket = null; S.jump = true;
+  if (id) localStorage.setItem('ratchet.org.current', id); else localStorage.removeItem('ratchet.org.current');
+  schedule();
+}
+
+const STATUS_ORDER = { working: 0, rework: 1, review: 2, waiting: 3, queued: 4, accepted: 5, blocked: 6, rejected: 7, failed: 8, dropped: 9 };
+const isOpen = (key, dflt) => (S.tree.has(key) ? S.tree.get(key) : dflt);
+function treeNode(key, open, headHtml, onHead, kids, cls = '') {
+  const wrap = h('div', `node${open ? '' : ' shut'} ${cls}`);
+  const head = h('div', 'nrow');
+  const car = h('button', 'car', kids ? IC.chev : ''); car.type = 'button'; if (kids) car.setAttribute('aria-label', open ? 'Collapse' : 'Expand'); else car.tabIndex = -1;
+  car.onclick = (e) => { e.stopPropagation(); if (kids) { S.tree.set(key, !open); schedule(); } };
+  const main = h('button', 'nmain', headHtml); main.type = 'button'; main.onclick = onHead;
+  head.append(car, main); wrap.append(head);
+  if (kids && open) { const k = h('div', 'kids'); kids(k); wrap.append(k); }
+  return wrap;
+}
+/** The chat list of the current workspace; each chat opens into its swarm: workstreams, tickets, live agents. */
+function renderChatTree() {
+  const box = $('#chatTree'); box.innerHTML = '';
+  const chats = chatsOf(S.settings.dir);
+  if (!chats.length) { box.append(h('div', 'empty', 'No chats in this workspace yet.')); return; }
+  for (const c of chats) {
+    const r = S.runs.get(c.id);
+    const on = c.id === S.current;
+    const live = c.status === 'running';
+    box.append(treeNode(`c:${c.id}`, isOpen(`c:${c.id}`, on || live), `${glyph(c.status ?? 'idle', true)}<span class="t">${esc(String(c.title).split('\n')[0])}</span><span class="n">${live ? '' : ago(c.t)}</span>`, () => select(c.id), r?.org ? (k) => swarmKids(r, k) : null, `chat${on ? ' on' : ''}`));
+  }
+}
+function swarmKids(r, k) {
+  const agents = [...r.agents.values()];
+  const liveDir = agents.filter((a) => a.role === 'director' && a.status === 'running').at(-1);
+  if (liveDir) k.append(leaf(liveDir, liveDir.title ?? 'Director'));
+  if (!r.streams.size) { if (r.status === 'running' && !liveDir) k.append(h('div', 'empty shimmer', 'Planning…')); return; }
+  const ts = [...r.tickets.values()];
+  for (const s of r.streams.values()) {
+    const sts = ts.filter((t) => t.stream === s.id).sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9) || a.id.localeCompare(b.id, undefined, { numeric: true }));
+    const active = sts.some((t) => ['working', 'review', 'rework'].includes(t.status)) || s.status === 'planning';
+    const key = `s:${r.id}:${s.id}`;
+    k.append(treeNode(key, isOpen(key, active), `${glyph(s.status === 'complete' ? 'accepted' : s.status === 'planning' || s.status === 'active' ? 'working' : s.status)}<span class="t">${esc(s.title)}</span><span class="n">${sts.length ? `${sts.filter((t) => t.status === 'accepted').length}/${sts.length}` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openPanel('board', () => { S.streamFocus = s.id; }); }, (kk) => {
+      for (const t of sts) {
+        const ag = agents.filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running');
+        const tk = `t:${r.id}:${t.id}`;
+        kk.append(treeNode(tk, isOpen(tk, ag.length > 0), `${glyph(t.status)}<span class="t${S.ticket === t.id ? ' sel' : ''}">${esc(t.title)}</span><span class="n">${t.attempts?.length > 1 ? `×${t.attempts.length} ` : ''}${t.score != null ? `${t.score}/10` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openTicket(t.id); }, ag.length ? (k3) => { for (const a of ag) k3.append(leaf(a)); } : null));
+      }
+      for (const a of agents.filter((x) => (x.id === `lead.${s.id}` || x.id.startsWith(`lead.${s.id}.`)) && x.status === 'running')) kk.append(leaf(a, a.id.includes('review') ? 'Lead reviewing' : 'Lead writing tickets'));
+      if (!sts.length && s.status !== 'planning') kk.append(h('div', 'empty', 'No tickets'));
+    }));
+  }
+}
+function leaf(a, label) {
+  const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
+  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n">${dur(Date.now() - a.t)}</span>${last ? `<span class="now">${esc(String(last).split('\n')[0].slice(0, 120))}</span>` : ''}`);
+  b.title = `${a.id} · ${a.title ?? ''}`;
+  return b;
+}
+function openPanel(tab, before) { before?.(); S.tab = tab; S.panel = true; if (tab === 'team' && !S.roster) loadRoster(); schedule(); }
+function closePanel() { S.panel = false; schedule(); }
+function openTicket(id) { S.ticket = id; openPanel('ticket'); }
+
+function renderRunbar() {
+  const r = cur(); const bar = $('#runbar');
+  bar.hidden = !r;
+  if (!r) return;
+  const live = r.status === 'running';
+  $('#chatTitle').textContent = (r.goal ?? r.task).split('\n')[0];
+  $('#chatTitle').title = r.goal ?? r.task;
+  $('#phaseDot').className = `dot ${r.approval ? 'waiting' : live ? (r.phase ?? 'running') : r.status}`;
+  $('#phaseText').textContent = r.approval ? 'Waiting for your approval' : live ? (r.phaseText ?? 'Working') : `${r.status[0].toUpperCase()}${r.status.slice(1)}${r.endNote ? ` · ${r.endNote}` : ''}`;
+  $('#phaseText').className = live && !r.approval ? 'shimmer' : '';
+  const ts = [...r.tickets.values()];
+  const c = (st) => ts.filter((t) => st.includes(t.status)).length;
+  const reworks = ts.reduce((n, t) => n + Math.max(0, (t.attempts?.length ?? 0) - 1), 0);
+  $('#progress').innerHTML = ts.length ? `<span class="bar"><i style="width:${Math.round((100 * c(['accepted'])) / ts.length)}%"></i></span><span><b>${c(['accepted'])}/${ts.length}</b> accepted</span><span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
+  $('#stopBtn').hidden = !live;
+}
+
+// ---------- the chat ----------
+function who(r, id) {
+  if (!id) return '';
+  if (['director', 'user', 'system', 'team', 'review'].includes(id)) return id === 'user' ? 'you' : id;
+  if (/^S\d+$/.test(id)) return `lead ${id}`;
+  const a = r.agents.get(id) ?? r.agents.get(`${id}~`);
+  return a?.account ? `${id} · ${a.account.replace(/~$/, '')}` : id;
+}
+const KIND_LABEL = { brief: 'brief', plan: 'plan', submission: 'submitted', review: 'review', feedback: 'sent back', decision: 'decision', note: 'note' };
+/** Fold a run of hand-offs into steps: one per ticket, one per workstream plan, the rest as notes. */
+function stepsOf(r, msgs) {
+  const steps = new Map();
+  for (const m of msgs) {
+    const key = m.ticket ? `t:${m.ticket}` : m.stream ? `s:${m.stream}` : `n:${m.id}`;
+    if (!steps.has(key)) steps.set(key, { key, ticket: m.ticket, stream: m.stream, msgs: [] });
+    steps.get(key).msgs.push(m);
+  }
+  return [...steps.values()];
+}
+const GLYPH = {
+  ok: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 8.3l2.3 2.2 4.7-5"/></svg>',
+  x: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/></svg>',
+  back: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"/><path d="M3.5 7.5H9a3 3 0 010 6H8"/></svg>',
+  term: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5l3 3-3 3M8 11h5"/></svg>',
+};
+/** A checklist mark: done, in progress, sent back, failed, waiting. */
+function glyph(status) {
+  if (['accepted', 'done', 'complete'].includes(status)) return `<span class="gl ok">${GLYPH.ok}</span>`;
+  if (['rejected', 'failed', 'blocked', 'dropped'].includes(status)) return `<span class="gl bad">${GLYPH.x}</span>`;
+  if (status === 'rework') return `<span class="gl warn">${GLYPH.back}</span>`;
+  if (['working', 'review', 'active', 'running'].includes(status)) return '<span class="gl live"><i></i></span>';
+  if (status === 'note') return '<span class="gl note"><i></i></span>';
+  return '<span class="gl wait"><i></i></span>';
+}
+const pill = (text) => `<span class="pill">${GLYPH.term}<span>${esc(String(text).split('\n')[0].slice(0, 160))}</span></span>`;
+function stepRow(r, st, gkey) {
+  const key = `${gkey}|${st.key}`;
+  const d = h('details', 'step'); d.open = S.openGroups.has(key);
+  d.ontoggle = () => { if (d.open) S.openGroups.add(key); else S.openGroups.delete(key); };
+  let head;
+  if (st.ticket) {
+    const t = r.tickets.get(st.ticket);
+    const ag = [...r.agents.values()].filter((a) => a.id.startsWith(`${st.ticket}.`));
+    const cmds = ag.reduce((n, a) => n + (a.tools ?? 0), 0);
+    const reviews = st.msgs.filter((m) => m.kind === 'review' && m.verdict);
+    const last = reviews.at(-1);
+    const worker = ag.filter((a) => a.role !== 'reviewer').at(-1);
+    head = `${glyph(t?.status)}<span class="t"><b>${esc(t?.title ?? st.ticket)}</b> <button type="button" class="cite" data-ticket="${esc(st.ticket)}">${esc(st.ticket)}</button></span><span class="meta"><span>${esc(ROLE_LABEL[t?.role ?? worker?.role] ?? '')}</span>${worker?.account ? `<span class="mono">${esc(worker.account.replace(/~$/, ''))}</span>` : ''}${cmds ? `<span>ran ${cmds} command${cmds === 1 ? '' : 's'}</span>` : ''}${reviews.length > 1 ? `<span>${reviews.length - 1}× sent back</span>` : ''}${last ? `<span class="kind ${last.verdict}">${esc(last.verdict === 'accept' ? 'accepted' : last.verdict === 'revise' ? 'sent back' : 'rejected')}</span>` : t ? `<span class="status ${t.status}">${esc(t.status)}</span>` : ''}</span>`;
+  } else if (st.stream) {
+    const s = r.streams.get(st.stream);
+    const plans = st.msgs.filter((m) => m.kind === 'plan');
+    const n = plans.reduce((k, m) => k + String(m.text).split('\n').filter((l) => /^T\d+/.test(l)).length, 0);
+    head = `${glyph(s?.status === 'planning' ? 'working' : s?.status)}<span class="t"><b>${esc(s?.title ?? st.stream)}</b></span><span class="meta"><span>Lead</span>${n ? `<span>${n} ticket${n === 1 ? '' : 's'} written</span>` : ''}${st.msgs.some((m) => m.kind === 'brief') ? '<span>briefed</span>' : ''}${st.msgs.filter((m) => m.kind === 'review').map((m) => `<span>${esc(String(m.text).split(':')[0])}</span>`).join('')}</span>`;
+  } else {
+    const m = st.msgs[0];
+    head = `${glyph('note')}<span class="t">${esc(String(m.text).split('\n')[0])}</span><span class="meta"><span>${esc(who(r, m.from))}</span></span>`;
+  }
+  d.append(h('summary', '', head));
+  const body = h('div', 'sbody');
+  for (const m of st.msgs) {
+    const kind = m.kind === 'review' && m.verdict ? `<span class="kind ${m.verdict}">${m.verdict}</span>` : `<span class="kind">${KIND_LABEL[m.kind] ?? m.kind}</span>`;
+    body.append(h('div', 'hand', `<div class="hh"><span>${esc(who(r, m.from))} → ${esc(who(r, m.to))}</span>${kind}<span class="tm">${clock(m.t)}</span></div><div class="md">${md(m.text, r.tickets)}</div>`));
+  }
+  if (st.ticket) {
+    const tools = [...r.agents.values()].filter((a) => a.id.startsWith(`${st.ticket}.`)).flatMap((a) => a.logs.filter((l) => l.k === 'tool').map((l) => ({ a, l })));
+    if (tools.length) body.append(h('div', 'cmds', tools.slice(-14).map(({ a, l }) => `<div><span class="who">${esc(a.id.split('.').pop())}</span>${esc(String(l.x).split('\n')[0].slice(0, 200))}</div>`).join('')));
+  }
+  d.append(body);
+  return d;
+}
+function stepsBlock(r, msgs, gkey) {
+  const steps = stepsOf(r, msgs);
+  const d = h('details', 'steps'); d.open = S.openGroups.has(gkey);
+  d.ontoggle = () => { if (d.open) S.openGroups.add(gkey); else S.openGroups.delete(gkey); };
+  const roles = new Set(); for (const m of msgs) { const a = r.agents.get(m.from); if (a?.role) roles.add(a.role); if (/^S\d+$/.test(m.from)) roles.add('lead'); }
+  const tickets = steps.filter((s) => s.ticket);
+  const verdicts = (v) => msgs.filter((m) => m.kind === 'review' && m.verdict === v).length;
+  const parts = [tickets.length && `${tickets.length} ticket${tickets.length === 1 ? '' : 's'}`, verdicts('accept') && `${verdicts('accept')} accepted`, verdicts('revise') && `${verdicts('revise')} sent back`, verdicts('reject') && `${verdicts('reject')} rejected`].filter(Boolean);
+  d.append(h('summary', '', `${glyph(r.status === 'running' && !msgs.length ? 'working' : 'note')}<span>The team worked${parts.length ? ` · ${parts.join(' · ')}` : ` · ${msgs.length} hand-off${msgs.length === 1 ? '' : 's'}`}</span>`));
+  const list = h('div', 'slist');
+  for (const st of steps) list.append(stepRow(r, st, gkey));
+  d.append(list);
+  return d;
+}
+function liveBlock(r) {
+  const running = [...r.agents.values()].filter((a) => a.status === 'running');
+  const box = h('div', 'livebox');
+  box.append(h('div', 'lhead', `<span class="spin"></span><span class="shimmer">${esc(r.phaseText ?? (running.length ? 'Working' : 'Thinking'))}</span>${running.length ? `<span class="n">${running.length} agent${running.length === 1 ? '' : 's'} working</span>` : ''}`));
+  for (const a of running.slice(0, 8)) {
+    const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
+    const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
+    const row = h('button', 'lrow', `<span class="w"><b>${esc(ROLE_LABEL[a.role] ?? a.role)}</b>${t ? ` on ${esc(t.title)}` : a.title ? ` · ${esc(a.title)}` : ''}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm">${dur(Date.now() - a.t)}</span><span class="now">${pill(last ?? 'starting…')}</span>`);
+    row.type = 'button'; if (t) row.onclick = () => openTicket(t.id);
+    box.append(row);
+  }
+  if (running.length > 8) box.append(h('div', 'note', `and ${running.length - 8} more`));
+  return box;
+}
+const SUGGEST = ['Find and fix the failing tests', 'Review this codebase and list the riskiest parts', 'Research how to make this faster, then do it', 'Write a test suite for the core module'];
+function renderThread() {
+  const box = $('#thread'); const r = cur(); const center = $('#center');
+  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  center.classList.toggle('fresh', !r);
+  box.innerHTML = '';
+  const below = $('#below'); below.innerHTML = '';
+  if (!r) {
+    const hero = h('div', 'hero');
+    hero.innerHTML = `<h1>What should the organisation work on?</h1><p>in <b>${esc(base(S.settings.dir))}</b></p>`;
+    box.append(hero);
+    const chips = h('div', 'suggest');
+    for (const s of SUGGEST) { const b = h('button', '', esc(s)); b.type = 'button'; b.onclick = () => { $('#input').value = s; autosize(); $('#input').focus(); }; chips.append(b); }
+    below.append(chips);
+    const chart = h('div', 'org-chart');
+    for (const role of ['director', 'lead', 'researcher', 'engineer', 'reviewer']) chart.append(h('span', '', `<b>${ROLE_LABEL[role]}</b> ${rosterAccounts(role).length}`));
+    const team = h('button', 'link', 'Set up the team'); team.type = 'button'; team.onclick = () => openPanel('team');
+    chart.append(team); below.append(chart);
+    $('#jump').hidden = true;
+    return;
+  }
+  const tickets = r.tickets;
+  const col = h('div', 'col-c');
+  const chat = [...r.chat].sort((a, b) => a.t - b.t);
+  let mi = 0; const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
+  chat.forEach((c, idx) => {
+    const group = []; while (mi < msgs.length && msgs[mi].t <= c.t) group.push(msgs[mi++]);
+    if (group.length) col.append(stepsBlock(r, group, `${r.id}:${idx}`));
+    if (c.from === 'user') { col.append(h('div', 'msg-user', `<div class="bubble">${esc(c.text)}</div>`)); return; }
+    const d = h('div', `msg-dir${c.error ? ' error' : ''}`);
+    d.innerHTML = `${c.report ? `<div class="who"><span class="tag">Report · cycle ${c.cycle ?? 1}</span><span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span></div>` : ''}<div class="md">${md(c.text, tickets)}</div>`;
+    if (c.plan?.length) {
+      const p = h('div', 'plan');
+      for (const w of c.plan) p.append(h('div', 'ws-i', `<div class="wh"><b>${esc(w.title)}</b><span class="k">${esc(w.kind ?? '')}</span></div><p>${esc(w.objective ?? '')}</p>${w.acceptance?.length ? `<ul>${w.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}`));
+      d.append(p);
+    }
+    const tools = h('div', 'tools');
+    const cp = h('button', 'ib', IC.copy); cp.type = 'button'; cp.title = 'Copy'; cp.onclick = () => navigator.clipboard?.writeText(c.text).then(() => { cp.innerHTML = IC.check; setTimeout(() => { cp.innerHTML = IC.copy; }, 1200); });
+    tools.append(cp);
+    if (c.report) { const rp = h('button', 'ib', `${IC.report}<span>Open report</span>`); rp.type = 'button'; rp.onclick = () => openPanel('report'); tools.append(rp); }
+    tools.append(h('span', 'tm', `Director · ${clock(c.t)}`));
+    d.append(tools);
+    col.append(d);
+  });
+  const rest = msgs.slice(mi);
+  if (rest.length) col.append(stepsBlock(r, rest, `${r.id}:tail:${chat.length}`));
+  if (r.status === 'running' && !r.approval) col.append(liveBlock(r));
+  if (r.approval) {
+    const card = h('div', 'card');
+    card.innerHTML = `<div class="ch"><b>${r.approval.kind === 'plan' ? 'Approve the plan?' : 'Continue?'}</b></div><div class="md">${md(r.approval.text, tickets)}</div>`;
+    const row = h('div', 'acts-row');
+    const ok = h('button', 'btn ok', r.approval.kind === 'plan' ? 'Approve plan' : 'Continue'); ok.type = 'button';
+    ok.onclick = () => call('POST', '/api/org/approve', { runId: r.id, ok: true }).catch((e) => toast(e.message));
+    const no = h('button', 'btn', r.approval.kind === 'plan' ? 'Reply with changes' : 'Stop here'); no.type = 'button';
+    no.onclick = () => { if (r.approval.kind === 'plan') $('#input').focus(); else call('POST', '/api/org/approve', { runId: r.id, ok: false }).catch((e) => toast(e.message)); };
+    row.append(ok, no); card.append(row); col.append(card);
+  }
+  if (r.status !== 'running' && r.endNote && !chat.some((c) => c.report)) col.append(h('div', 'endnote', esc(r.endNote)));
+  box.append(col);
+  if (near || S.jump) { box.scrollTop = box.scrollHeight; S.jump = false; }
+  $('#jump').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+}
+
+function renderComposer() {
+  const r = cur();
+  const fresh = !r;
+  $('#mode').closest('.sel').hidden = !fresh;
+  $('#indep').closest('.sel').hidden = !fresh;
+  $('#input').placeholder = fresh ? 'Describe the goal. The director plans it, the team does it, reviewers check it…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
+  $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
+}
+
+function fillModes() {
+  const sel = $('#mode'); if (sel.options.length) return;
+  for (const m of S.modes.length ? S.modes : [{ id: 'research', label: 'Research' }]) { const o = h('option', '', esc(m.label)); o.value = m.id; o.title = m.summary ?? ''; sel.append(o); }
+}
+
+// ---------- right panel ----------
+function renderTabs() {
+  const r = cur();
+  for (const b of document.querySelectorAll('#tabs button')) {
+    b.setAttribute('aria-selected', String(b.dataset.tab === S.tab));
+    if (b.dataset.tab === 'board' && r) { const n = [...r.tickets.values()].filter((t) => ['working', 'rework', 'review'].includes(t.status)).length; b.innerHTML = `Board${n ? `<span class="badge">${n}</span>` : ''}`; }
+    if (b.dataset.tab === 'files') b.innerHTML = `Files${S.ftabs.length ? `<span class="badge">${S.ftabs.length}</span>` : ''}`;
+  }
+}
+
+function renderPanel() {
+  const p = $('#panel');
+  if (S.tab === 'files' && p.dataset.tab === 'files' && p.dataset.file === (S.factive ?? '')) return; // keep scroll in the viewer
+  const keep = p.dataset.tab === S.tab ? p.scrollTop : 0;
+  if (S.tab === 'team' && p.dataset.tab === 'team' && p.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return; // do not steal focus mid-edit
+  p.innerHTML = ''; p.dataset.tab = S.tab; delete p.dataset.file;
+  ({ ticket: panelTicket, board: panelBoard, team: panelTeam, files: panelFiles, report: panelReport })[S.tab](p);
+  p.scrollTop = keep;
+}
+
+function acctChip(id, harness) { return id ? `<span class="acct" style="--c:${HCOLOR(harness ?? S.accounts.get(id)?.harness)}">${esc(id)}</span>` : '<span class="acct">unassigned</span>'; }
+
+function panelTicket(p) {
+  const r = cur(); const t = r?.tickets.get(S.ticket);
+  if (!t) { p.append(h('div', 'empty', 'Pick a ticket in the work tree, the board or a citation in the chat.')); return; }
+  const s = r.streams.get(t.stream);
+  const last = t.attempts?.at(-1);
+  p.append(h('div', '', `<h3>${esc(t.title)}</h3><div class="kv"><span class="status ${t.status}">${esc(t.status)}</span><span><b>${esc(t.id)}</b></span><span style="display:inline-flex;align-items:center;gap:6px"><i class="rdot" style="--rc:${RCOLOR(t.role)}"></i>${esc(ROLE_LABEL[t.role] ?? t.role)}</span><span>${esc(s ? `${s.id} ${s.title}` : t.stream)}</span>${t.deps?.length ? `<span>after ${t.deps.map((d) => `<button class="cite" data-ticket="${esc(d)}">${esc(d)}</button>`).join(' ')}</span>` : ''}${t.difficulty ? `<span>${esc(t.difficulty)}</span>` : ''}</div>${t.note ? `<p class="note" style="margin-top:6px">${esc(t.note)}</p>` : ''}${t.override ? `<p class="note">${esc(t.override)}</p>` : ''}`));
+  p.append(h('h4', '', 'Brief'), h('div', 'md', md(t.brief, r.tickets)));
+  if (t.deliverable) p.append(h('div', 'kv', `<span>Deliverable: <b>${esc(t.deliverable)}</b></span>`));
+  if (t.files?.length) p.append(h('div', 'kv', `<span>Files: <b class="mono">${t.files.map(esc).join(', ')}</b></span>`));
+  const crit = last?.review?.criteria ?? [];
+  const ul = h('ul', 'crit');
+  t.acceptance.forEach((a, i) => { const c = crit.find((x) => x.n === i + 1); ul.append(h('li', '', `<span class="m ${c ? (c.met ? 'y' : 'n') : ''}">${c ? (c.met ? '✓' : '✗') : '○'}</span><span>${esc(a)}${c?.note ? `<small>${esc(c.note)}</small>` : ''}</span>`)); });
+  p.append(h('h4', '', 'Acceptance criteria'), ul);
+
+  p.append(h('h4', '', `Attempts${t.attempts?.length ? ` · ${t.attempts.length}` : ''}`));
+  if (!t.attempts?.length) p.append(h('div', 'empty', t.status === 'waiting' ? 'Waiting on its dependencies.' : 'Not started yet.'));
+  for (const a of [...(t.attempts ?? [])].reverse()) {
+    const d = h('div', 'attempt');
+    d.innerHTML = `<header><b>Attempt ${a.n}</b>${acctChip(a.account, a.harness)}</header><div class="md">${md(a.summary, r.tickets)}</div>${a.evidence?.length ? `<ul class="ev">${a.evidence.map((e) => `<li>${esc(e.claim)} <span class="mono" style="color:var(--text-3)">— ${inline(e.source)}</span></li>`).join('')}</ul>` : ''}${a.artifacts?.length ? `<div class="kv"><span>Artifacts: <b class="mono">${a.artifacts.map(esc).join(', ')}</b></span></div>` : ''}`;
+    if (a.review) d.append(h('div', 'rv', `<header><span class="kind ${a.review.verdict}">${esc(a.review.verdict)}</span><b>${a.review.score}/10</b> reviewed by ${acctChip(a.review.account, a.review.harness)}</header><div class="md">${md(a.review.feedback, r.tickets)}</div>`));
+    p.append(d);
+  }
+  const live = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running').at(-1) ?? [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`)).at(-1);
+  if (live) {
+    p.append(h('h4', '', `Log · ${esc(live.id)} ${live.status === 'running' ? '(live)' : ''}`));
+    const log = h('div', 'log');
+    log.innerHTML = live.logs.slice(-60).map((l) => `<div class="${l.k === 'tool' ? 'tool' : l.k === 'err' ? 'err' : ''}">${esc(l.x)}</div>`).join('') || 'No output yet.';
+    p.append(log); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
+  }
+  if (r.status === 'running' || ['rejected', 'blocked', 'failed'].includes(t.status)) {
+    const act = h('div', 'actions');
+    const note = h('input'); note.placeholder = 'Note for the author or reviewer'; note.id = 'ticketNote';
+    const mk = (label, cls, action) => { const b = h('button', `btn ${cls}`, label); b.type = 'button'; b.onclick = () => call('POST', '/api/org/ticket', { runId: r.id, ticket: t.id, action, note: note.value.trim() }).then(() => toast(`${t.id}: ${action} sent`, false)).catch((e) => toast(e.message)); return b; };
+    act.append(note, mk('Accept', 'ok', 'accept'), mk('Rework', '', 'revise'), mk('Reject', 'bad', 'reject'));
+    p.append(h('h4', '', 'Your call'), act);
+  }
+}
+
+const COLUMNS = [['To do', ['queued', 'waiting']], ['In progress', ['working', 'rework']], ['In review', ['review']], ['Accepted', ['accepted']], ['Rejected', ['rejected', 'failed', 'blocked']], ['Dropped', ['dropped']]];
+function panelBoard(p) {
+  const r = cur();
+  if (!r || !r.tickets.size) { p.append(h('div', 'empty', 'Tickets show here as a board once leads write them: to do, in progress, in review, accepted, rejected.')); return; }
+  let ts = [...r.tickets.values()];
+  if (S.streamFocus && r.streams.has(S.streamFocus)) {
+    const s = r.streams.get(S.streamFocus);
+    const head = h('div', '', `<h3>${esc(s.title)} <span class="status ${s.status}">${esc(s.status)}</span></h3><p class="note" style="margin-top:4px">${esc(s.objective)}</p>${s.acceptance?.length ? `<ul class="note" style="padding-left:1.1em">${s.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}${s.summary ? `<div class="md" style="font-size:13px;margin-top:6px">${md(s.summary, r.tickets)}</div>` : ''}`);
+    const all = h('button', 'ghost', '← all workstreams'); all.type = 'button'; all.onclick = () => { S.streamFocus = null; schedule(); };
+    p.append(all, head, h('div', '', '<br>'));
+    ts = ts.filter((t) => t.stream === s.id);
+  }
+  const board = h('div', 'board');
+  for (const [label, sts] of COLUMNS) {
+    const items = ts.filter((t) => sts.includes(t.status)).sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9));
+    if (!items.length) continue;
+    const col = h('div', 'col', `<h5><span>${label}</span><span>${items.length}</span></h5>`);
+    for (const t of items) {
+      const c = h('button', 'tcard', `<div><span class="id"><span class="dot ${t.status}"></span>${esc(t.id)} · ${esc(t.stream)}</span></div><div>${esc(t.title)}</div><div class="rl" style="--rc:${RCOLOR(t.role)}">${esc(ROLE_LABEL[t.role])}${t.attempts?.length > 1 ? ` · attempt ${t.attempts.length}` : ''}${t.score != null ? ` · ${t.score}/10` : ''}</div>`);
+      c.type = 'button'; c.onclick = () => openTicket(t.id); col.append(c);
+    }
+    board.append(col);
+  }
+  p.append(board);
+}
+
+function rosterAccounts(role) {
+  const rr = (S.rosterDraft ?? S.roster)?.roles?.[role];
+  const all = [...S.accounts.values()].filter((a) => a.enabled !== false);
+  return rr?.accounts?.length ? all.filter((a) => rr.accounts.includes(a.id)) : all;
+}
+
+function panelTeam(p) {
+  if (!S.rosterDraft) { p.append(h('div', 'empty', 'Loading the team…')); loadRoster(); return; }
+  const R = S.rosterDraft;
+  p.append(h('div', '', `<h3>Team</h3><p class="note" style="margin-top:4px">Choose which accounts play each role. With none chosen a role may use any signed-in account. Reviewers are always picked from a different model family than the author when one is available. Sub-agents lets a harness fan out internally (Claude Code's Task tool) on top of Ratchet's own parallelism.</p>`));
+  const running = new Map();
+  for (const r of S.runs.values()) for (const a of r.agents.values()) if (a.status === 'running') running.set(a.role, (running.get(a.role) ?? 0) + 1);
+  const accts = [...S.accounts.values()];
+  for (const role of ['director', 'lead', 'researcher', 'engineer', 'reviewer']) {
+    const rr = R.roles[role];
+    const box = h('div', 'role'); box.style.setProperty('--rc', RCOLOR(role));
+    box.append(h('div', 'rh', `<b>${esc(S.roles[role]?.label ?? ROLE_LABEL[role])}</b><small></small>${running.get(role) ? `<span class="live">${running.get(role)} working</span>` : ''}`));
+    box.append(h('p', '', esc(S.roles[role]?.summary ?? '')));
+    const picks = h('div', 'picks');
+    if (!accts.length) picks.append(h('span', 'note', 'No accounts yet. Use Harnesses in the top bar to connect them.'));
+    for (const a of accts) {
+      const on = rr.accounts.includes(a.id);
+      const b = h('button', `pick${a.enabled === false || a.authed === false ? ' off' : ''}`, esc(a.id));
+      b.type = 'button'; b.style.setProperty('--c', HCOLOR(a.harness)); b.setAttribute('aria-pressed', String(on));
+      b.title = `${a.harness} · ${a.status}${a.authed === false ? ' · signed out' : ''}${a.load ? ` · ${a.load} running` : ''}`;
+      b.onclick = () => { rr.accounts = on ? rr.accounts.filter((x) => x !== a.id) : [...rr.accounts, a.id]; S.rosterDirty = true; schedule(); };
+      picks.append(b);
+    }
+    box.append(picks);
+    const opts = h('div', 'opts');
+    const hs = h('label', 'sel', '<span>Prefer</span>'); const sel = h('select');
+    for (const hn of ['any', ...S.harnesses]) { const o = h('option', '', esc(hn)); o.value = hn; if (hn === rr.harness) o.selected = true; sel.append(o); }
+    sel.onchange = () => { rr.harness = sel.value; S.rosterDirty = true; };
+    hs.append(sel); opts.append(hs);
+    if (role !== 'director' && role !== 'lead') {
+      const sl = h('label', 'sel', '<span>Sub-agents</span>'); const n = h('input'); n.type = 'number'; n.min = 0; n.max = 8; n.value = rr.subagents;
+      n.onchange = () => { rr.subagents = Number(n.value) || 0; S.rosterDirty = true; };
+      sl.append(n); opts.append(sl);
+    }
+    box.append(opts); p.append(box);
+  }
+  p.append(h('h4', '', 'Accounts'));
+  const acctBox = h('div', 'accts'); accountRows(acctBox, { compact: true }); p.append(acctBox);
+  const det = h('div', 'actions'); const db = h('button', 'btn', 'Detect and connect harnesses…'); db.type = 'button'; db.onclick = openHarnesses; det.append(db); p.append(det);
+  p.append(h('h4', '', 'Limits'));
+  const lim = h('div', 'limits');
+  const LBL = { workstreams: 'Workstreams per cycle', tickets: 'Tickets per wave', rework: 'Rework attempts', waves: 'Follow-up waves', cycles: 'Cycles per goal', parallel: 'Parallel tickets per stream' };
+  for (const [k, label] of Object.entries(LBL)) {
+    const l = h('label', '', `<span>${label}</span>`); const n = h('input'); n.type = 'number'; n.min = 0; n.value = R.limits[k];
+    n.onchange = () => { R.limits[k] = Number(n.value); S.rosterDirty = true; };
+    l.append(n); lim.append(l);
+  }
+  p.append(lim);
+  const act = h('div', 'actions');
+  const save = h('button', 'primary', 'Save team'); save.type = 'button';
+  save.onclick = async () => { try { const j = await call('POST', '/api/org/roster', { roster: S.rosterDraft }); S.roster = j.roster; S.rosterDraft = structuredClone(j.roster); S.rosterDirty = false; toast('Team saved. It applies to runs started from now on.', false); schedule(); } catch (e) { toast(e.message); } };
+  const reset = h('button', 'ghost', 'Discard changes'); reset.type = 'button'; reset.onclick = () => { S.rosterDraft = structuredClone(S.roster); S.rosterDirty = false; schedule(); };
+  act.append(save, reset); p.append(act);
+}
+async function loadRoster() {
+  if (S.rosterLoading) return; S.rosterLoading = true;
+  try { const j = await call('GET', '/api/org/roster'); S.roster = j.roster; S.rosterDraft = structuredClone(j.roster); S.roles = j.roles; S.harnesses = j.harnesses; schedule(); }
+  catch (e) { toast(e.message); } finally { S.rosterLoading = false; }
+}
+
+function panelReport(p) {
+  const r = cur();
+  if (!r?.report) { p.append(h('div', 'empty', 'The director writes a report at the end of each cycle.')); return; }
+  p.append(h('div', 'md', md(r.report, r.tickets)));
+}
+
+// ---------- files ----------
+async function loadDir(path) {
+  try { const j = await call('GET', `/api/files?path=${encodeURIComponent(path)}`); S.files.set(path, j.entries); renderFiles(); }
+  catch (e) { S.files.set(path, []); renderFiles(); if (path) toast(e.message); }
+}
+const ICON = {
+  chev: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"/></svg>',
+  file: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.75h5l3.25 3.25v8.25c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1V2.75c0-.55.45-1 1-1z"/><path d="M9 1.75V5h3.25"/></svg>',
+};
+const EXT_TINT = { md: '#8b9cff', py: '#6fa8dc', js: '#d9c26b', mjs: '#d9c26b', ts: '#6fa8dc', tsx: '#6fa8dc', json: '#6cc59a', toml: '#c79a6b', yml: '#c79a6b', yaml: '#c79a6b', sh: '#6cc59a', cu: '#a08ce0', cpp: '#a08ce0', c: '#a08ce0', h: '#a08ce0', rs: '#d4896b', go: '#5fb3a6', html: '#d4896b', css: '#7fa6d9', ipynb: '#d9a35b', txt: '#8a8a93', csv: '#6cc59a', tsv: '#6cc59a', pdf: '#e27d7d', zip: '#8a8a93' };
+function renderFiles() {
+  const box = $('#fileTree'); box.innerHTML = '';
+  const walk = (path, into) => {
+    const entries = S.files.get(path);
+    if (!entries) { into.append(h('div', 'empty', 'Loading…')); return; }
+    if (!entries.length) into.append(h('div', 'empty', path ? 'Empty' : 'Empty folder.'));
+    for (const e of entries) {
+      const full = path ? `${path}/${e.name}` : e.name;
+      const open = S.fopen.has(full);
+      const ext = e.name.includes('.') ? e.name.split('.').pop().toLowerCase() : '';
+      const row = h('button', `frow${e.dir ? ' dir' : ''}${open ? ' open' : ''}${full === S.factive ? ' on' : ''}${e.name.startsWith('.') ? ' hid' : ''}`,
+        `<span class="car">${e.dir ? ICON.chev : ''}</span><span class="ic" style="${e.dir ? '' : `color:${EXT_TINT[ext] ?? 'var(--text-3)'}`}">${e.dir ? ICON.folder : ICON.file}</span><span class="nm">${esc(e.name)}</span><span class="sz">${e.dir ? '' : fmtSize(e.size)}</span>`);
+      row.type = 'button'; row.title = full;
+      row.onclick = () => {
+        if (e.dir) { if (open) S.fopen.delete(full); else { S.fopen.add(full); if (!S.files.has(full)) loadDir(full); } renderFiles(); }
+        else openFile(full);
+      };
+      into.append(row);
+      if (e.dir && open) { const kids = h('div', 'fkids'); walk(full, kids); into.append(kids); }
+    }
+  };
+  walk('', box);
+}
+async function openFile(path) {
+  if (!S.ftabs.includes(path)) S.ftabs.push(path);
+  S.factive = path; S.tab = 'files'; S.panel = true;
+  try { S.fcache.set(path, await call('GET', `/api/file?path=${encodeURIComponent(path)}`)); } catch (e) { S.fcache.set(path, { error: e.message }); }
+  $('#panel').dataset.file = '__stale'; renderFiles(); schedule();
+}
+function panelFiles(p) {
+  p.dataset.file = S.factive ?? '';
+  if (!S.ftabs.length) { p.append(h('div', 'empty', 'Open a file from the tree on the left.')); return; }
+  const tabs = h('div', 'ftabs');
+  for (const f of S.ftabs) {
+    const b = h('button', f === S.factive ? 'on' : '', `<span>${esc(f.split('/').pop())}</span><span class="x" aria-label="Close">×</span>`); b.type = 'button'; b.title = f;
+    b.onclick = (ev) => {
+      if (ev.target.classList.contains('x')) { S.ftabs = S.ftabs.filter((x) => x !== f); if (S.factive === f) S.factive = S.ftabs.at(-1) ?? null; }
+      else S.factive = f;
+      p.dataset.file = '__stale'; schedule();
+    };
+    tabs.append(b);
+  }
+  p.append(tabs);
+  const f = S.fcache.get(S.factive);
+  if (!f) { p.append(h('div', 'empty', 'Loading…')); return; }
+  if (f.error || f.binary) { p.append(h('div', 'empty', esc(f.error ?? 'Binary file; not shown.'))); return; }
+  const isMd = /\.md$/i.test(S.factive);
+  if (isMd) { const d = h('div', 'md'); d.style.marginTop = '12px'; d.innerHTML = md(f.text, cur()?.tickets); p.append(d); }
+  else {
+    const code = h('div', 'code'); code.style.marginTop = '8px';
+    const lines = f.text.split('\n'); const cm = /\.(py|sh|toml|ya?ml|gitignore|env|r)$|^\./i.test(S.factive.split('/').pop()) ? /^\s*#/ : /^\s*(\/\/|\/\*|\*)/;
+    code.innerHTML = lines.map((l, i) => `<span class="ln">${i + 1}</span><span class="lc${cm.test(l) ? ' c' : ''}">${esc(l) || ' '}</span>`).join('');
+    p.append(code);
+  }
+  if (f.truncated) p.append(h('p', 'note', `Showing the first 512 KB of ${fmtSize(f.size)}.`));
+}
+
+// ---------- wiring ----------
+async function send() {
+  const input = $('#input'); const text = input.value.trim(); if (!text) return;
+  const r = cur(); $('#send').disabled = true;
+  try {
+    if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value }); select(j.runId); }
+    else await call('POST', '/api/org/say', { runId: r.id, text });
+    input.value = ''; S.jump = true; autosize();
+  } catch (e) { toast(e.message); } finally { $('#send').disabled = false; }
+}
+function autosize() { const t = $('#input'); if (!t.value) { t.style.height = ''; return; } t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`; }
+
+$('#composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
+$('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+$('#input').addEventListener('input', autosize);
+$('#wsBtn').onclick = wsMenu;
+$('#newChat').onclick = () => newChat();
+$('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org.filesShut', S.filesShut); document.body.classList.toggle('files-shut', S.filesShut); };
+document.body.classList.toggle('files-shut', S.filesShut);
+for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
+$('#newChat').innerHTML = IC.plus; $('#filesUp').innerHTML = IC.refresh; $('#closePanel').innerHTML = IC.x; $('#filesFold .car').innerHTML = IC.chev;
+$('#stopBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); };
+$('#filesUp').onclick = () => { S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
+$('#classicLink').href = `/classic?t=${encodeURIComponent(token)}`;
+$('#harnessBtn').onclick = () => openHarnesses();
+$('#closePanel').onclick = closePanel;
+$('#jump').onclick = () => { const t = $('#thread'); t.scrollTo({ top: t.scrollHeight, behavior: 'smooth' }); };
+$('#thread').addEventListener('scroll', () => { const t = $('#thread'); $('#jump').hidden = !cur() || t.scrollHeight - t.scrollTop - t.clientHeight < 120; }, { passive: true });
+for (const b of document.querySelectorAll('[data-open]')) b.onclick = () => (S.panel && S.tab === b.dataset.open ? closePanel() : openPanel(b.dataset.open));
+for (const b of document.querySelectorAll('#tabs button[data-tab]')) b.onclick = () => openPanel(b.dataset.tab);
+document.addEventListener('click', (e) => {
+  const c = e.target.closest('.cite[data-ticket]'); if (c) { e.preventDefault(); openTicket(c.dataset.ticket); return; }
+  const cb = e.target.closest('.cbcopy'); if (cb) navigator.clipboard?.writeText(cb.closest('.codeblk').querySelector('code').textContent).then(() => { cb.innerHTML = IC.check; setTimeout(() => { cb.innerHTML = IC.copy; }, 1200); });
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !S.dialog && S.panel) closePanel(); });
+
+// deep links: #tab=team, #ticket=T3, #run=<id>, #file=path, #open=workspace|harnesses
+const hash = new URLSearchParams(location.hash.slice(1));
+if (hash.get('run')) S.current = hash.get('run');
+if (hash.get('tab')) { S.tab = hash.get('tab'); S.panel = true; }
+if (hash.get('ticket')) { S.ticket = hash.get('ticket'); S.tab = 'ticket'; S.panel = true; }
+if (hash.get('file')) openFile(hash.get('file'));
+if (hash.get('open')) setTimeout(() => (hash.get('open') === 'workspace' ? openWorkspace() : openHarnesses()), 600);
+
+// ---------- resizable sections ----------
+const LAYOUT_KEY = 'ratchet.org.layout';
+const layout = (() => { try { return JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}'); } catch { return {}; } })();
+function applyLayout() {
+  const st = document.documentElement.style;
+  for (const k of ['wl', 'wr', 'hf']) { if (layout[k]) st.setProperty(`--${k}`, `${layout[k]}px`); else st.removeProperty(`--${k}`); }
+}
+function clampLayout(k, v) {
+  const W = window.innerWidth; const left = $('.left').getBoundingClientRect();
+  if (k === 'wl') return Math.max(200, Math.min(v, W - (S.panel ? (layout.wr ?? $('.right').offsetWidth) : 0) - 420));
+  if (k === 'wr') return Math.max(280, Math.min(v, W - (layout.wl ?? left.width) - 380));
+  return Math.max(38, Math.min(v, left.height - 7 - 90));
+}
+function initLayout() {
+  applyLayout();
+  for (const g of document.querySelectorAll('.gutter')) {
+    const k = g.dataset.g; const vertical = g.classList.contains('v');
+    const set = (v) => { layout[k] = Math.round(clampLayout(k, v)); applyLayout(); };
+    const save = () => localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+    g.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault(); g.setPointerCapture(ev.pointerId); g.classList.add('drag'); document.body.classList.add('resizing', vertical ? 'v' : 'h');
+      const left = $('.left').getBoundingClientRect(); const app = $('#app').getBoundingClientRect();
+      const move = (m) => {
+        if (k === 'wl') set(m.clientX - app.left - 8 - 4);
+        else if (k === 'wr') set(app.right - 8 - m.clientX - 4);
+        else set(left.bottom - m.clientY - 3);
+      };
+      const up = () => { g.classList.remove('drag'); document.body.classList.remove('resizing', 'v', 'h'); g.removeEventListener('pointermove', move); save(); };
+      g.addEventListener('pointermove', move); g.addEventListener('pointerup', up, { once: true }); g.addEventListener('pointercancel', up, { once: true });
+    });
+    g.addEventListener('dblclick', () => { delete layout[k]; applyLayout(); save(); });
+    g.addEventListener('keydown', (ev) => {
+      const cur = layout[k] ?? (k === 'wl' ? $('.left').offsetWidth : k === 'wr' ? $('.right').offsetWidth : $('.files').offsetHeight);
+      const step = ev.shiftKey ? 64 : 16;
+      const dir = { ArrowLeft: k === 'wr' ? 1 : -1, ArrowRight: k === 'wr' ? -1 : 1, ArrowUp: k === 'hf' ? 1 : -1, ArrowDown: k === 'hf' ? -1 : 1 }[ev.key];
+      if (!dir || (vertical !== (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight'))) return;
+      ev.preventDefault(); set(cur + dir * step); save();
+    });
+  }
+  window.addEventListener('resize', () => { for (const k of Object.keys(layout)) layout[k] = Math.round(clampLayout(k, layout[k])); applyLayout(); });
+}
+
+// ---------- dialogs ----------
+function dialog(kind, title, build) {
+  closeDialog();
+  const ov = h('div', 'overlay'); const d = h('div', 'dialog'); d.setAttribute('role', 'dialog'); d.setAttribute('aria-label', title);
+  ov.append(d); document.body.append(ov);
+  const close = h('button', 'icon', '×'); close.type = 'button'; close.setAttribute('aria-label', 'Close'); close.onclick = closeDialog;
+  const state = { kind, el: ov, d, render: () => { d.innerHTML = ''; const head = h('header', '', `<h3>${esc(title)}</h3>`); head.append(close); d.append(head); build(d, state); } };
+  S.dialog = state; state.render();
+  ov.addEventListener('pointerdown', (e) => { if (e.target === ov) closeDialog(); });
+  return state;
+}
+function closeDialog() { S.dialog?.el.remove(); S.dialog = null; }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.dialog) { e.stopPropagation(); closeDialog(); } }, true);
+const cmd = (line) => call('POST', '/api/cmd', { line });
+
+// ---------- workspace picker ----------
+function openWorkspace() {
+  const st = { path: S.settings.dir, data: null, err: null };
+  const load = async (p) => {
+    try { const r = await fetch(`/api/ls?path=${encodeURIComponent(p)}&t=${encodeURIComponent(token)}`); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'cannot open'); st.data = j; st.path = j.path; st.err = null; }
+    catch (e) { st.err = e.message; }
+    S.dialog?.kind === 'workspace' && S.dialog.render();
+  };
+  const choose = async (p) => {
+    try { await cmd(`dir ${p}`); select(null); closeDialog(); $('#input').focus(); } catch (e) { toast(e.message); }
+  };
+  dialog('workspace', 'Workspace folder', (d) => {
+    const bar = h('div', 'path'); const inp = h('input'); inp.value = st.path; inp.spellcheck = false; inp.setAttribute('aria-label', 'Folder path');
+    inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); load(inp.value.trim()); } };
+    const up = h('button', 'btn', '↑'); up.type = 'button'; up.title = 'Parent folder'; up.onclick = () => st.data && load(st.data.parent);
+    const go = h('button', 'btn', 'Go'); go.type = 'button'; go.onclick = () => load(inp.value.trim());
+    bar.append(up, inp, go); d.append(bar);
+    const list = h('div', 'list');
+    if (st.err) list.append(h('div', 'empty', esc(st.err)));
+    const recent = (S.settings.recent ?? []).filter((r) => r !== S.settings.dir);
+    if (recent.length && st.path === S.settings.dir) {
+      list.append(h('div', 'sect', 'Recent'));
+      for (const r of recent) { const b = h('button', 'item', `<span class="ic" style="color:var(--text-3)">${ICON.folder}</span><span class="mono">${esc(r)}</span>`); b.type = 'button'; b.onclick = () => choose(r); list.append(b); }
+    }
+    if (st.data) {
+      list.append(h('div', 'sect', st.data.dirs.length ? 'Folders' : 'No folders here'));
+      for (const name of st.data.dirs) {
+        const tags = st.data.meta?.[name] ?? [];
+        const b = h('button', 'item', `<span class="ic" style="color:var(--text-3)">${ICON.folder}</span><span>${esc(name)}</span><span class="tag">${esc(tags.join(' · '))}</span>`);
+        b.type = 'button'; b.onclick = () => load(`${st.data.path.replace(/\/$/, '')}/${name}`); b.ondblclick = () => choose(`${st.data.path.replace(/\/$/, '')}/${name}`);
+        list.append(b);
+      }
+    } else if (!st.err) list.append(h('div', 'empty', 'Loading…'));
+    d.append(list);
+    const foot = h('footer', ''); const note = h('span', 'note', st.path === S.settings.dir ? 'Current workspace' : 'Click a folder to open it, double-click to use it');
+    const mk = h('button', 'ghost', 'New folder…'); mk.type = 'button';
+    mk.onclick = async () => { const name = prompt('New folder name'); if (!name?.trim()) return; try { await cmd(`dir mk ${st.path.replace(/\/$/, '')}/${name.trim()}`); closeDialog(); } catch (e) { toast(e.message); } };
+    const use = h('button', 'primary', 'Use this folder'); use.type = 'button'; use.onclick = () => choose(st.path);
+    foot.append(note, mk, use); d.append(foot);
+    requestAnimationFrame(() => list.querySelector('.item')?.scrollIntoView({ block: 'nearest' }));
+  });
+  load(st.path);
+}
+
+// ---------- harnesses: detect, connect, sign in ----------
+const HLABEL = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', gemini: 'Gemini CLI' };
+const home = (p) => (p && S.home ? p.replace(S.home, '~') : p);
+function acctState(a) {
+  if (a.checking) return ['Checking…', ''];
+  if (a.limitedUntil > Date.now()) return [`Limited until ${clock(a.limitedUntil)}`, 'warn'];
+  if (a.authed === false) return ['Signed out', 'bad'];
+  if (a.authed === true) return [a.email ? `Signed in · ${a.email}` : 'Signed in', 'ok'];
+  return [a.authMessage ?? 'Not checked', ''];
+}
+function accountRows(box, { compact = false } = {}) {
+  const accts = [...S.accounts.values()];
+  if (!accts.length) box.append(h('div', 'empty', 'No accounts yet.'));
+  for (const a of accts) {
+    const row = h('div', 'arow');
+    const sw = h('button', 'sw'); sw.type = 'button'; sw.setAttribute('role', 'switch'); sw.setAttribute('aria-checked', String(a.enabled !== false)); sw.title = a.enabled !== false ? 'In use: click to keep work off it' : 'Not in use: click to use it';
+    sw.onclick = () => cmd(`account ${a.enabled !== false ? 'disable' : 'enable'} ${a.id}`).catch((e) => toast(e.message));
+    const [state, cls] = acctState(a);
+    const who = h('div', 'who2', `<span class="acct" style="--c:${HCOLOR(a.harness)}">${esc(a.id)}</span>${a.label && a.label !== a.harness ? ` <span class="note">${esc(a.label)}</span>` : ''}<small><span class="st ${cls}">${esc(state)}</span> · ${esc(home(a.configDir) || 'default login')}</small>`);
+    const ops = h('div', 'ops');
+    const mk = (label, fn, cls2 = '') => { const b = h('button', cls2, label); b.type = 'button'; b.onclick = fn; ops.append(b); return b; };
+    if (['claude', 'codex', 'antigravity'].includes(a.harness) && a.configDir) mk('Sign in', () => { S.logins[a.id] = { text: '', url: null, done: false }; call('POST', '/api/login', { id: a.id }).catch((e) => toast(e.message)); S.dialog?.render(); schedule(); });
+    if (['claude', 'codex'].includes(a.harness)) mk('Check', () => cmd(`account probe ${a.id}`).catch((e) => toast(e.message))).disabled = !!a.checking;
+    // two clicks instead of confirm(): some embedded browsers block native dialogs, which made Remove do nothing
+    if (!compact) { const rm = mk('Remove', () => {
+      if (rm.dataset.arm) { rm.disabled = true; rm.textContent = 'Removing…'; cmd(`account rm ${a.id}`).catch((e) => { toast(e.message); rm.disabled = false; }); return; }
+      rm.dataset.arm = '1'; rm.textContent = 'Confirm remove'; rm.title = 'Its login folder is left on disk';
+      setTimeout(() => { if (rm.isConnected && !rm.disabled) { delete rm.dataset.arm; rm.textContent = 'Remove'; } }, 4000);
+    }, 'danger'); }
+    row.append(sw, who, ops);
+    const L = S.logins[a.id];
+    if (L && !(L.done && L.ok)) {
+      const lg = h('div', 'login');
+      if (L.url) lg.append(h('div', '', `<a href="${esc(L.url)}" target="_blank" rel="noopener noreferrer">Open the sign-in page ↗</a>`));
+      if (L.text) lg.append(h('div', 'log', esc(L.text.trim().split('\n').slice(-6).join('\n'))));
+      if (!L.done && a.harness === 'claude') {
+        const r2 = h('div', 'row2'); const code = h('input'); code.placeholder = 'Paste the code from the browser';
+        code.value = L.code ?? ''; code.oninput = () => { L.code = code.value; };
+        const send = h('button', 'btn', 'Send'); send.type = 'button';
+        send.onclick = () => { if (code.value.trim()) call('POST', '/api/login/input', { id: a.id, text: code.value.trim() }).catch((e) => toast(e.message)); };
+        code.onkeydown = (e) => { if (e.key === 'Enter') send.onclick(); };
+        r2.append(code, send); lg.append(r2);
+      }
+      if (L.done && !L.ok) lg.append(h('div', 'note', 'Sign-in did not finish. Try again, or sign in from a terminal.'));
+      row.append(lg);
+    }
+    box.append(row);
+  }
+}
+async function openHarnesses() {
+  const st = { cands: null, picked: new Set(), err: null, busy: false };
+  const load = async () => {
+    try {
+      const j = await call('GET', '/api/harnesses/detect');
+      st.cands = j.candidates; st.harnesses = j.harnesses; S.home = j.home;
+      st.picked = new Set(j.candidates.filter((c) => !c.account && c.signedIn !== false).map(key));
+    } catch (e) { st.err = e.message; }
+    S.dialog?.kind === 'harness' && S.dialog.render();
+  };
+  const key = (c) => `${c.harness}|${c.configDir ?? ''}`;
+  dialog('harness', 'Harnesses and accounts', (d) => {
+    const list = h('div', 'list');
+    list.append(h('div', 'sect', 'Found on this machine'));
+    if (st.err) list.append(h('div', 'empty', esc(st.err)));
+    else if (!st.cands) list.append(h('div', 'empty', 'Looking for Claude Code, Codex, Antigravity, OpenCode and Gemini logins…'));
+    else if (!st.cands.length) list.append(h('div', 'empty', S.settings.mock ? 'Detection is off with mock agents.' : 'No harness CLIs found. Install one, or add a fresh account below.'));
+    for (const c of st.cands ?? []) {
+      const on = st.picked.has(key(c));
+      const b = h('button', `item cand${c.account ? ' done' : ''}`, `<span class="cb" aria-hidden="true">${c.account ? '✓' : on ? '✓' : ''}</span><span class="acct" style="--c:${HCOLOR(c.harness)}">${esc(HLABEL[c.harness] ?? c.harness)}</span><span class="mono">${esc(c.via.join(', '))}${c.configDir ? ` → ${esc(home(c.configDir))}` : ''}</span><span class="tag">${c.account ? `added as ${esc(c.account)}` : c.signedIn ? 'signed in' : c.signedIn === false ? 'needs sign-in' : 'login unknown'}</span>`);
+      b.type = 'button'; b.disabled = !!c.account; b.setAttribute('aria-pressed', String(on || !!c.account));
+      b.onclick = () => { if (on) st.picked.delete(key(c)); else st.picked.add(key(c)); S.dialog.render(); };
+      list.append(b);
+    }
+    list.append(h('div', 'sect', 'Connected accounts'));
+    const accts = h('div', 'accts'); accountRows(accts); list.append(accts);
+    const add = h('div', 'addacct', '<span>Add a fresh account</span>');
+    const sel = h('select'); for (const hn of (st.harnesses ?? S.harnesses ?? ['claude', 'codex', 'antigravity'])) { const o = h('option', '', esc(HLABEL[hn] ?? hn)); o.value = hn; sel.append(o); }
+    const go = h('button', 'btn', 'Create and sign in'); go.type = 'button';
+    go.onclick = async () => {
+      const before = new Set(S.accounts.keys());
+      try { await cmd(`account add ${sel.value}`); } catch (e) { return toast(e.message); }
+      setTimeout(() => { const id = [...S.accounts.keys()].find((k) => !before.has(k)); if (id && ['claude', 'codex', 'antigravity'].includes(sel.value)) { S.logins[id] = { text: '', url: null, done: false }; call('POST', '/api/login', { id }).catch(() => {}); } }, 300);
+    };
+    add.append(sel, go); list.append(add);
+    d.append(list);
+    const foot = h('footer', '');
+    const n = st.picked.size;
+    foot.append(h('span', 'note', 'Wrappers such as claude2 are read for the config folder they point at; each folder is its own account.'));
+    const skip = h('button', 'ghost', 'Done'); skip.type = 'button'; skip.onclick = () => { localStorage.setItem('ratchet.org.setupSeen', sig(st.cands)); closeDialog(); };
+    const imp = h('button', 'primary', n ? `Connect ${n}` : 'Connect'); imp.type = 'button'; imp.disabled = !n || st.busy;
+    imp.onclick = async () => {
+      st.busy = true; S.dialog.render();
+      try {
+        const items = (st.cands ?? []).filter((c) => st.picked.has(key(c))).map((c) => ({ harness: c.harness, configDir: c.configDir }));
+        const j = await call('POST', '/api/harnesses/import', { items });
+        toast(`Connected ${j.added.length} account${j.added.length === 1 ? '' : 's'}`, false);
+        await load();
+      } catch (e) { toast(e.message); }
+      st.busy = false; S.dialog?.render();
+    };
+    foot.append(skip, imp); d.append(foot);
+  });
+  load();
+}
+const sig = (cands) => (cands ?? []).filter((c) => !c.account).map((c) => `${c.harness}|${c.configDir ?? ''}`).sort().join(',');
+async function firstRunSetup() {
+  if (S.settings.mock) return;
+  try {
+    const j = await call('GET', '/api/harnesses/detect');
+    S.home = j.home;
+    const fresh = sig(j.candidates);
+    // open setup when nothing is connected, or when new logins appeared since you last closed it
+    if (!S.accounts.size || (fresh && fresh !== localStorage.getItem('ratchet.org.setupSeen'))) openHarnesses();
+  } catch { /* offline */ }
+}
+
+// start up last, once every function and constant above exists
+connect(); loadRoster(); loadDir(''); initLayout();

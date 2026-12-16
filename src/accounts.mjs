@@ -1,21 +1,18 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { ENV_KEY } from './harness.mjs';
+import { ENV_KEY, HARNESSES } from './harness.mjs';
+import { detect, sameDir, hasLogin } from './detect.mjs';
 
 export const HOME = process.env.RATCHET_HOME ?? join(homedir(), '.ratchet');
 const FILE = join(HOME, 'accounts.json');
 
-const which = (bin) => {
-  try { return execFileSync('which', [bin], { encoding: 'utf8' }).trim() || null; } catch { return null; }
-};
 
 const fresh = (a) => ({ ...a, enabled: a.enabled !== false, status: a.limitedUntil > Date.now() ? 'limited' : 'idle', load: 0, limitedUntil: a.limitedUntil > Date.now() ? a.limitedUntil : 0, task: null, done: 0, failed: 0, authed: null, email: null, plan: null });
 
 export function pub(a) {
   return {
-    id: a.id, harness: a.harness, enabled: a.enabled !== false, model: a.model ?? null, status: a.status, load: a.load, limitedUntil: a.limitedUntil,
+    id: a.id, harness: a.harness, label: a.label ?? null, bin: a.bin ?? null, enabled: a.enabled !== false, model: a.model ?? null, status: a.status, load: a.load, limitedUntil: a.limitedUntil,
     task: a.task, done: a.done, failed: a.failed, authed: a.authed, checking: !!a.checking, authMessage: a.authMessage ?? null, email: a.email, plan: a.plan, configDir: a.configDir,
   };
 }
@@ -51,10 +48,13 @@ export class AccountPool {
       saved = JSON.parse(readFileSync(FILE, 'utf8'));
       if (!Array.isArray(saved)) throw new Error(`Invalid account registry: ${FILE}`);
     } else {
+      // first start: register every login already on this machine (wrappers like claude2, extra config folders, opencode)
       saved = [];
-      if (which('claude')) saved.push({ id: 'claude-1', harness: 'claude', configDir: null });
-      if (which('codex')) saved.push({ id: 'codex-1', harness: 'codex', configDir: null });
-      if (which('agy')) saved.push({ id: 'antigravity-1', harness: 'antigravity', configDir: null });
+      const n = {};
+      for (const c of detect()) {
+        n[c.harness] = (n[c.harness] ?? 0) + 1;
+        saved.push({ id: `${c.harness}-${n[c.harness]}`, harness: c.harness, configDir: c.configDir, ...(c.label ? { label: c.label } : {}), ...(c.bin ? { bin: c.bin } : {}) });
+      }
       this.writeRegistry(saved);
     }
     this.accounts = saved.map((entry) => { const a = fresh(entry); if (a.harness === 'codex') Object.assign(a, codexIdentity(a.configDir)); return a; });
@@ -74,7 +74,7 @@ export class AccountPool {
     const existing = new Map(this.accounts.map((a) => [a.id, a]));
     this.accounts = saved.map((entry) => {
       const a = existing.get(entry.id);
-      if (a && a.harness === entry.harness && a.configDir === entry.configDir) { a.enabled = entry.enabled !== false; a.model = entry.model || null; a.limitedUntil = Math.max(a.limitedUntil || 0, entry.limitedUntil || 0); return a; }
+      if (a && a.harness === entry.harness && a.configDir === entry.configDir) { a.enabled = entry.enabled !== false; a.model = entry.model || null; a.label = entry.label ?? null; a.bin = entry.bin ?? null; a.limitedUntil = Math.max(a.limitedUntil || 0, entry.limitedUntil || 0); return a; }
       const restored = fresh(entry);
       if (restored.harness === 'codex') Object.assign(restored, codexIdentity(restored.configDir));
       return restored;
@@ -83,7 +83,7 @@ export class AccountPool {
 
   save() {
     if (this.mock) return;
-    this.writeRegistry(this.accounts.map(({ id, harness, configDir, enabled, limitedUntil, model }) => ({ id, harness, configDir, enabled: enabled !== false, model: model || null, limitedUntil: limitedUntil > Date.now() ? limitedUntil : 0 })));
+    this.writeRegistry(this.accounts.map(({ id, harness, configDir, enabled, limitedUntil, model, label, bin }) => ({ id, harness, configDir, ...(label ? { label } : {}), ...(bin ? { bin } : {}), enabled: enabled !== false, model: model || null, limitedUntil: limitedUntil > Date.now() ? limitedUntil : 0 })));
   }
 
   list() { return this.accounts; }
@@ -100,6 +100,33 @@ export class AccountPool {
     mkdirSync(configDir, { recursive: true });
     if (harness === 'antigravity') mkdirSync(join(configDir, 'run'), { recursive: true, mode: 0o700 });
     const a = fresh({ id, harness, configDir });
+    this.accounts.push(a);
+    this.save();
+    this.publish(a);
+    return a;
+  }
+
+  /** Register a login that already exists on this machine (a detected config folder or CLI). */
+  addExisting({ harness, configDir = null, bin = null, label = null }) {
+    this.syncRegistry();
+    if (!HARNESSES.includes(harness)) throw new Error(`unknown harness ${harness}`);
+    const dup = this.accounts.find((a) => a.harness === harness && sameDir(harness, a.configDir, configDir));
+    if (dup) return dup;
+    // a wrapper such as claude2 takes over a same-numbered account whose Ratchet-made folder was never signed in,
+    // so claude-2 ends up pointing at ~/.claude-2 instead of a duplicate claude-4 appearing next to a dead claude-2
+    const n = /(\d+)$/.exec(label ?? '')?.[1] ?? /(\d+)$/.exec(configDir ?? '')?.[1];
+    const stale = n && this.get(`${harness}-${n}`);
+    if (stale && stale.configDir && stale.configDir.startsWith(join(HOME, 'accounts')) && !hasLogin(harness, stale.configDir)) {
+      Object.assign(stale, { configDir, label, bin, authed: null, email: null, plan: null });
+      if (harness === 'codex') Object.assign(stale, codexIdentity(configDir));
+      this.save();
+      this.publish(stale);
+      return stale;
+    }
+    let i = this.accounts.filter((a) => a.harness === harness).length + 1;
+    while (this.get(`${harness}-${i}`)) i++;
+    const a = fresh({ id: `${harness}-${i}`, harness, configDir, label, bin });
+    if (harness === 'codex') Object.assign(a, codexIdentity(configDir));
     this.accounts.push(a);
     this.save();
     this.publish(a);

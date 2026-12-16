@@ -66,7 +66,30 @@ loginctl enable-linger $USER # optional: keep running while logged out
 
 After a restart Ratchet reloads the workspace's earlier runs. A run that was cut off shows as interrupted with a **resume** button: agents that already finished are restored from disk and only the rest run again.
 
-## The UI
+## Organisation mode (the main page)
+
+The page Ratchet opens is an organisation of agents that you talk to. You give the **director** a goal in the chat, and it plans how the work is split:
+
+```
+you ⇄ director ── plans workstreams, answers you, signs off each cycle
+        └─ project lead (one per workstream) ── writes tickets with acceptance criteria, reviews the workstream, adds follow-ups
+             └─ researcher / engineer ── works a ticket and submits evidence
+                  └─ reviewer, from another model family ── accept · send back for rework · reject
+```
+
+- **Tickets and reviews.** Every ticket has acceptance criteria written before work starts. A reviewer from a different harness checks the submission against them, re-running commands and opening sources. *Accept* counts only if every criterion was confirmed met; otherwise it is downgraded to rework. A ticket sent back gets the feedback point by point. Its last rework attempt goes to a different harness. When it runs out of attempts, or is rejected, it is escalated to its lead, who can re-scope it in a follow-up wave.
+- **Coordination.** Tickets declare the workspace files they modify. Tickets that touch the same file never run at the same time, and dependencies (`after T2`) wait for acceptance. If a dependency fails, the tickets that need it are dropped instead of running on bad input.
+- **Limits against cascades.** The number of workstreams per cycle, tickets per wave, rework attempts, follow-up waves, cycles per goal and parallel tickets are all capped. The run's agent and cost budgets also apply.
+- **You stay in the loop.** Messages you send while the team works go to every agent that starts afterwards, and the director replies. With **Independence: Approve plans**, the director waits for you to approve each plan or reply with changes. In the ticket panel you can accept, rework or reject any ticket yourself. Writing to a run that has finished starts another cycle with your new direction, and the same works for an interrupted run.
+- **Team.** In the **Team** tab you choose which accounts play each role, for example the director on `claude-1`, engineers on every Codex account, and reviewers on Claude and Antigravity. You also set each role's preferred harness and how many sub-agents a harness may fan out internally (Claude Code's Task tool). With no accounts chosen, a role may use any signed-in account. The roster is saved in `~/.ratchet/org.json`.
+
+The page has a sidebar, the chat, and a side panel that stays closed until you open something in it. Every divider can be dragged (arrow keys nudge a focused divider, double-click resets it) and sizes are remembered. **Top bar:** the workspace switcher in the middle lists your workspaces, opens another folder, and can drop the others from the list. **Sidebar:** *Chats* of the current workspace; each chat opens into its live swarm: workstreams, their tickets, and the agent working on each ticket with its account, elapsed time and current command. Below that, the workspace *Files*. **Chat:** a new chat opens with the composer in the middle and a few suggestions. While the team works, its hand-offs fold into one block per stretch of work with a checklist row per ticket (who did it, how many commands it ran, how often review sent it back, the verdict) that expands into the briefs, submissions, reviews and commands; a live strip shows what each running agent is doing right now. Ticket ids anywhere link to the ticket. **Side panel** (Board, Team and Report in the top bar, or click any ticket or file): *Ticket* (brief, criteria checked off by the reviewer, every attempt with its account, evidence and review, the live log, your override), *Board*, *Team*, *Files* (a read-only viewer with tabs) and *Report*. Esc closes it.
+
+From the Terminal: `org [-m mode] [--approve] <goal>` and `team`. Everything is written to `<workspace>/.ratchet/runs/<id>/`: `events.jsonl`, `org.json` (streams and tickets), `tickets/<id>/` for each ticket's notes, and `REPORT.md`.
+
+The original swarm dashboard, with the research swarm, the optimise loop, kernel campaigns, account sign-in and the shell, is at **Classic view** (`/classic`).
+
+## The classic view
 
 The screen is built to stay calm while dozens of agents run. Details appear only when you ask for them.
 
@@ -96,7 +119,7 @@ accounts                   # status, load, done/failed, reset times
 account rm <id>
 ```
 
-The first start auto-registers `claude-1`, `codex-1` and `antigravity-1` for the CLIs it finds, using your existing logins.
+The first start registers every login already on the machine. It finds the CLIs on PATH and in common install folders (`claude`, `codex`, `agy`, `opencode`, `gemini`, including `~/.opencode/bin`). It also reads wrapper scripts such as `claude2` (`exec env CLAUDE_CONFIG_DIR=~/.claude-2 claude "$@"`) and registers the folder each one points at as its own account, and it picks up extra config folders such as `~/.claude-3` or `~/.codex-account-2`. **Harnesses** in the top bar runs the same detection at any time. It shows which logins are signed in, connects the ones you tick, signs accounts in (open the sign-in page, paste the code), checks them, includes or excludes them and removes them. Whenever new logins appear on the machine, the dialog opens by itself.
 
 | Harness | How Ratchet drives it | Per-account isolation |
 | --- | --- | --- |
@@ -203,6 +226,8 @@ Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `failures
 
 | Command | Does |
 | --- | --- |
+| `org [-m mode] [--approve] <goal>` | Start an organisation run (director, leads, workers, reviewers) |
+| `team` | Which accounts play each organisation role, and the limits |
 | `run <task>` | Launch a research swarm |
 | `follow <instruction>` | Queue instructions for subsequent agents and rounds |
 | `resume <run>` | Re-run an interrupted research run, restoring finished agents |
@@ -236,7 +261,7 @@ npm test          # node --test tests/*.test.mjs
 npm run demo      # ratchet --mock
 ```
 
-Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend).
+Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/org.mjs` (organisation mode: roles, tickets, reviews), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend: `org.*` is the main page, `index.html` + `app.js` the classic view).
 
 ## Roadmap
 

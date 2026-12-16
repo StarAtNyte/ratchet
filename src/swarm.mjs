@@ -36,11 +36,12 @@ export class Swarm {
   }
 
   /** Pick the best account for a harness preference, waiting for slots / resets. */
-  async acquire(pref, signal, onWait, pin = null, exclude = new Set(), strict = false) {
+  async acquire(pref, signal, onWait, pin = null, exclude = new Set(), strict = false, allow = null) {
     let announced = false;
     for (;;) {
       if (signal.aborted) throw new Error('aborted');
-      const all = this.pool.list();
+      // allow: a role restricted to a set of accounts (org roster) only ever sees those
+      const all = this.pool.list().filter((a) => !allow || allow.includes(a.id));
       all.forEach((a) => this.pool.refresh(a));
       // signed-out accounts and accounts that already failed this agent are skipped
       const eligible = all.filter((a) => a.enabled !== false && (pin ? a.id === pin : a.authed !== false && !exclude.has(a.id)));
@@ -71,8 +72,8 @@ export class Swarm {
   }
 
   /** A harness different from `h` that has accounts, for cross-model checks; 'any' when none. */
-  other(h) {
-    const alts = [...new Set(this.pool.list().filter((a) => a.enabled !== false).map((a) => a.harness))].filter((x) => x !== h);
+  other(h, allow = null) {
+    const alts = [...new Set(this.pool.list().filter((a) => a.enabled !== false && (!allow || allow.includes(a.id))).map((a) => a.harness))].filter((x) => x !== h);
     return alts.length ? alts[Math.floor(Math.random() * alts.length)] : 'any';
   }
 
@@ -118,7 +119,7 @@ export class Swarm {
 
     for (let attempt = 0; attempt < 6; attempt++) {
       let acct;
-      try { acct = await this.acquire(avoid ? this.other(avoid) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify'); }
+      try { acct = await this.acquire(avoid ? this.other(avoid, spec.allow) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify' || spec.strict === true, spec.allow ?? null); }
       catch (e) { return this.finish(run, rec, { ok: false, text: '', error: e.message }); }
       rec.harness = acct.harness; rec.account = acct.id;
       acct.task = `${spec.role}: ${spec.title}`;
@@ -221,8 +222,12 @@ export class Swarm {
     const dir = join(this.settings.dir, '.ratchet', 'runs');
     if (!existsSync(dir)) return 0;
     const folders = readdirSync(dir).filter((f) => existsSync(join(dir, f, 'events.jsonl'))).sort().slice(-limit);
+    const loaded = new Set([...this.runs.values()].map((r) => r.root));
+    let n = 0;
     for (const f of folders) {
       const root = join(dir, f);
+      if (loaded.has(root)) continue; // already open from an earlier visit to this workspace
+      n++;
       let events;
       try { events = readFileSync(join(root, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)); } catch { continue; }
       const start = events.find((e) => e.kind === 'run.start');
@@ -240,7 +245,7 @@ export class Swarm {
       for (const e of events) this.emitRaw({ ...e, runId: id, restored: true });
       if (!ended) this.emitRaw({ kind: 'run.end', runId: id, status: 'interrupted', note: `Ratchet stopped mid-run. Type: resume ${id}` });
     }
-    return folders.length;
+    return n;
   }
 
   /** Re-run an interrupted or failed run; agents that already succeeded are restored from disk, not re-run. */

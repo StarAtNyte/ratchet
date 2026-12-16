@@ -5,7 +5,7 @@ const TOPICS = [
   'counterexample search', 'literature of adjacent fields', 'formal / symbolic approach',
 ];
 
-const roleOf = (prompt) => /\[\[ROLE:(\w+)\]\]/.exec(prompt)?.[1] ?? 'worker';
+const roleOf = (prompt) => /\[\[ROLE:([\w-]+)\]\]/.exec(prompt)?.[1] ?? 'worker';
 
 /** Simulated agent: no CLI, no quota. Mirrors the real result contract. */
 export async function runMock(args) {
@@ -30,6 +30,7 @@ async function runMockInner({ account, prompt, onLog, signal }) {
   }
 
   try {
+    if (role.startsWith('org-')) return await mockOrg(role, prompt, step);
     if (role === 'plan') {
       await step('text', 'Reading the workspace and decomposing the task into independent lines of attack.');
       await step('tool', 'Glob **/*');
@@ -51,7 +52,18 @@ async function runMockInner({ account, prompt, onLog, signal }) {
       await step('tool', 'Bash python bench.py');
       const fam = ['tiling', 'fusion', 'vectorize', 'cache-blocking', 'unroll'][Math.floor(Math.random() * 5)];
       const knob = ['block size', 'unroll factor', 'vector width', 'tile shape', 'prefetch distance'][Math.floor(Math.random() * 5)];
-      return { ok: true, text: `\`\`\`json\n${JSON.stringify({ idea: `${fam} of the hot loop with ${knob} ${2 ** (2 + Math.floor(Math.random() * 6))}`, family: fam })}\n\`\`\`` };
+      return { ok: true, text: `\`\`\`json\n${JSON.stringify({ idea: `${fam} of the hot loop with ${knob} ${2 ** (2 + Math.floor(Math.random() * 6))}`, family: fam, hypothesis: `${fam} cuts memory traffic in the inner loop`, prediction: '-5% time; no change would contradict it' })}\n\`\`\`` };
+    }
+
+    if (role === 'reflect') {
+      await step('text', 'Reading the experiment log.');
+      return { ok: true, text: '**Works**\n- tiling of the hot loop (c3, c7): fewer cache misses\n\n**Does not work**\n- unrolling beyond 8: no gain beyond noise\n\n**Untried**\n- fusing the reduction with the exponent pass: one memory sweep instead of two' };
+    }
+
+    if (role === 'audit') {
+      await step('text', 'Reading the diff for hard-coded answers, special cases and timing tricks.');
+      const bad = Math.random() < 0.15;
+      return { ok: true, text: `\`\`\`json\n${JSON.stringify(bad ? { verdict: 'suspect', reasons: ['returns a cached result when the input size matches the benchmark'] } : { verdict: 'clean', reasons: [] })}\n\`\`\`` };
     }
 
     if (role === 'worker') {
@@ -99,4 +111,68 @@ async function runMockInner({ account, prompt, onLog, signal }) {
   } catch (e) {
     return { ok: false, text: '', error: e.message, limited: false };
   }
+}
+
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+const json = (o, pre = '') => ({ ok: true, text: `${pre}\n\`\`\`json\n${JSON.stringify(o)}\n\`\`\`` });
+
+/** Organisation roles: director, leads, workers and reviewers, with a realistic share of rework. */
+async function mockOrg(role, prompt, step) {
+  if (role === 'org-plan') {
+    const said = /\nuser: ([^\n]*)\n(?![\s\S]*\nuser: )/.exec(prompt)?.[1] ?? '';
+    if (/^(hi|hello|hey|halo|thanks?)\b|^what is this\b/i.test(said.trim())) {
+      await step('tool', 'Read README.md');
+      return { ok: true, text: `Hi! This workspace holds a small kernel project.\n\`\`\`json\n${JSON.stringify({ mode: 'answer', reply: 'Hi! This workspace holds a small softmax kernel and its benchmark. Give me a goal and I will set up the team.', workstreams: [] })}\n\`\`\`` };
+    }
+    await step('tool', 'Glob **/*');
+    await step('text', 'Reading the workspace to scope the goal.');
+    const ws = [
+      { title: 'Literature and prior art', objective: 'Establish what is known and the strongest baseline.', kind: 'research', acceptance: ['At least 3 primary sources cited with the mechanism each uses', 'Baseline named with its reported number'], brief: 'Survey, then pick the baseline.' },
+      { title: 'Prototype and measure', objective: 'Build the most promising method and measure it against the baseline.', kind: 'build', acceptance: ['Prototype runs from one command', 'Measured against the baseline on the same split'], brief: 'Code-heavy; tests required.' },
+      { title: 'Falsification', objective: 'Try to break the leading idea.', kind: 'experiment', acceptance: ['At least two adversarial cases run with their outputs recorded'], brief: 'A refutation counts as success.' },
+    ];
+    return json({ reply: 'I will run this as three workstreams: a literature line to fix the baseline, a build line that prototypes the best method and measures it, and a falsification line that tries to break it. Each ticket is reviewed by a different model family before it counts.', done: false, workstreams: ws }, 'Plan ready.');
+  }
+  if (role === 'org-lead') {
+    await step('text', 'Splitting the workstream into tickets.');
+    const n = 2 + Math.floor(Math.random() * 2);
+    const tickets = Array.from({ length: n }, (_, i) => ({
+      key: String.fromCharCode(97 + i), title: pick(['Survey recent papers', 'Reproduce the baseline', 'Implement tiled variant', 'Write the benchmark harness', 'Ablate the cache size', 'Search counterexamples', 'Profile the hot loop', 'Check units and edge cases']),
+      role: i % 2 ? 'engineer' : 'researcher', brief: 'Do the work described in the title and report checkable evidence.',
+      acceptance: ['Evidence for every claim (url, file:line or command output)', 'Result compared with the baseline'], deliverable: 'notes.md with results',
+      files: i % 2 ? ['src/kernel.py'] : [], deps: i === n - 1 && n > 2 ? ['a'] : [], difficulty: pick(['low', 'medium', 'high']),
+    }));
+    return json({ tickets });
+  }
+  if (role === 'org-work') {
+    await step('tool', pick(['WebSearch recent results', 'Read src/kernel.py', 'Grep "baseline"']));
+    await step('text', 'Working through the brief.');
+    await step('tool', pick(['Bash python bench.py --n 4096', 'Bash pytest -q', 'WebFetch arxiv.org/abs/2506.13131']));
+    await step('text', 'Writing up the submission.');
+    return json({ summary: `Done: ${pick(['baseline reproduced at 41.2 ms', 'tiled variant 1.37x faster than baseline', 'three sources agree on the mechanism', 'found a counterexample at n=37'])}.`, artifacts: ['notes.md'], evidence: [{ claim: 'Measured result', source: 'command: python bench.py --n 4096 -> 30.1 ms' }], status: 'done' }, 'Summary of the work.');
+  }
+  if (role === 'org-review') {
+    await step('tool', 'Read notes.md');
+    await step('tool', 'Bash python bench.py --n 4096');
+    const attempt = Number(/attempt (\d+) of/.exec(prompt)?.[1] ?? 1);
+    const r = Math.random();
+    const verdict = attempt === 1 ? (r < 0.5 ? 'accept' : r < 0.9 ? 'revise' : 'reject') : r < 0.8 ? 'accept' : 'revise';
+    const met = verdict === 'accept';
+    return json({ verdict, score: met ? 7 + Math.floor(Math.random() * 3) : 3 + Math.floor(Math.random() * 3), criteria: [{ n: 1, met: true, note: 'sources open and match' }, { n: 2, met, note: met ? 'reproduced 30.4 ms vs 41.0 ms baseline' : 'no comparison on the same split' }], feedback: met ? 'Solid.' : verdict === 'revise' ? 'Compare against the baseline on the same split and seed, and give the exact command.' : 'This approach cannot meet the criterion; measure end-to-end instead of the micro-benchmark.' });
+  }
+  if (role === 'org-lead-review') {
+    await step('text', 'Reviewing the tickets against the workstream criteria.');
+    const canAdd = !/No more tickets can be added/.test(prompt);
+    const more = canAdd && Math.random() < 0.35;
+    return json({ verdict: more ? 'needs_more' : 'complete', summary: 'Accepted tickets establish the baseline and a measured improvement; one rejected approach is recorded as a dead end.', followups: more ? [{ key: 'f', title: 'Close the remaining gap', role: 'engineer', brief: 'Re-scope the rejected ticket end-to-end.', acceptance: ['End-to-end number reported'], deliverable: 'notes.md', files: [], deps: [], difficulty: 'medium' }] : [] });
+  }
+  if (role === 'org-chat') {
+    await step('text', 'Checking the board.');
+    return json({ reply: 'Noted. The team is mid-way: tickets in review are being checked by another model family. Your instruction now goes to every agent that starts from here.', stop: false });
+  }
+  if (role === 'org-report') {
+    await step('text', 'Writing the report.', 900);
+    return { ok: true, text: '## What we established\n\n- The baseline reproduces at **41.2 ms** (T1, accepted).\n- A tiled variant is **1.37x faster** on the same split, independently re-measured (T3, accepted).\n\n## Dead ends\n\n- Micro-benchmark-only speedups were rejected by review: they did not hold end to end.\n\n## Next\n\n- Try the tiled variant at n=2^14.\n\n```json\n{"verdict":"partial","next":["Run the tiled variant at n=2^14"]}\n```' };
+  }
+  return json({});
 }
