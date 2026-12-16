@@ -60,7 +60,7 @@ function onEvent(e) {
     case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text }); if (a.logs.length > 120) a.logs.splice(0, a.logs.length - 120); } break; }
     case 'agent.end': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.status = e.ok ? 'done' : 'failed'; a.error = e.error; a.t1 = e.t ?? Date.now(); } break; }
     case 'agent.usage': { const r = run(e.runId); r.usage = { tokens: e.runTokens, cost: e.runCost }; break; }
-    case 'account': S.accounts.set(e.account.id, e.account); if (S.dialog?.kind === 'harness') S.dialog.render(); break;
+    case 'account': S.accounts.set(e.account.id, e.account); if (S.dialog?.kind === 'harness') S.dialog.render(); if (S.pop?.el.classList.contains('usagepop')) S.pop.render(); break;
     case 'settings': {
       const moved = S.settings.dir !== e.settings.dir;
       S.settings = e.settings;
@@ -190,6 +190,7 @@ const IC = {
   report: I('<path d="M4 1.8h5.2L12.5 5v8.2c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V2.8c0-.6.4-1 1-1z"/><path d="M9 1.8V5h3.5M5.5 8.5h5M5.5 11h3.5"/>'),
   plug: I('<path d="M5.5 1.8v3M10.5 1.8v3M4 4.8h8v2.5a4 4 0 01-8 0V4.8zM8 11.3v3"/>'),
   classic: I('<path d="M2 4h12M2 8h12M2 12h7"/>'),
+  gauge: I('<path d="M2.5 11a5.5 5.5 0 1111 0"/><path d="M8 11l2.6-3.2"/>'),
   more: I('<circle cx="3.5" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r=".9" fill="currentColor" stroke="none"/>'),
   pen: I('<path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z"/>'),
   pin: I('<path d="M6 2.5h4M7 2.5v4L4.5 9h7L9 6.5v-4M8 9v4.5"/>'),
@@ -571,6 +572,25 @@ function fillModes() {
 }
 
 // ---------- team: which harness plays each role, and on which model ----------
+const TEAM_PRESETS = [
+  ['agy leads, Claude and Codex work', { director: ['antigravity'], lead: ['antigravity'], researcher: ['claude', 'codex'], engineer: ['claude', 'codex'], reviewer: ['claude', 'codex'] }],
+  ['Claude leads, Codex builds', { director: ['claude'], lead: ['claude'], researcher: ['claude', 'antigravity'], engineer: ['codex'], reviewer: ['claude', 'antigravity'] }],
+  ['Everyone does everything', { director: [], lead: [], researcher: [], engineer: [], reviewer: [] }],
+];
+/** The organisation at a glance: each role, the harnesses that play it, and who is working right now. */
+function orgChart(R) {
+  const box = h('div', 'orgchart');
+  const running = [...S.runs.values()].flatMap((r) => [...(r.agents?.values?.() ?? [])]).filter((a) => a.status === 'running');
+  const now = (role) => running.filter((a) => a.role === role).length;
+  const node = (role) => {
+    const rr = R.roles[role]; const fam = rr.accounts?.length ? [`${rr.accounts.length} pinned`] : rr.harnesses?.length ? rr.harnesses.map(short) : ['any harness'];
+    const n = now(role);
+    return h('div', `onode${n ? ' live' : ''}`, `<b>${ROLE_LABEL[role]}</b><span>${esc(fam.join(' · '))}</span>${n ? `<em>${n} working</em>` : ''}`);
+  };
+  const row = (...roles) => { const r = h('div', 'orow'); for (const x of roles) r.append(node(x)); return r; };
+  box.append(row('director'), h('div', 'olink'), row('lead'), h('div', 'olink'), row('researcher', 'engineer'), h('div', 'olink'), row('reviewer'));
+  return box;
+}
 const ROLE_ORDER = ['director', 'lead', 'researcher', 'engineer', 'reviewer'];
 const ROLE_NOTE = { director: 'plans, decides, reports', lead: 'turns workstreams into tickets', researcher: 'reads, analyses, experiments', engineer: 'builds and measures', reviewer: 'checks work from another model family' };
 S.models = new Map();
@@ -609,7 +629,8 @@ function roleEditor(box) {
     const rr = R.roles[role];
     rr.harnesses ??= []; rr.models ??= {}; rr.efforts ??= {};
     const row = h('div', 'rrow');
-    row.append(h('div', 'rl', `<b>${ROLE_LABEL[role]}</b><small>${ROLE_NOTE[role]}</small>`));
+    const elig = [...S.accounts.values()].filter((a) => a.enabled !== false && a.authed !== false && (rr.accounts?.length ? rr.accounts.includes(a.id) : !rr.harnesses?.length || rr.harnesses.includes(a.harness))).length;
+    row.append(h('div', 'rl', `<b>${ROLE_LABEL[role]}</b><small>${ROLE_NOTE[role]}</small><small class="elig">${elig} account${elig === 1 ? '' : 's'} can play it</small>`));
     const right = h('div', 'rr');
     const chips = h('div', 'hchips');
     const any = !rr.harnesses.length && !rr.accounts?.length;
@@ -773,8 +794,18 @@ function rosterAccounts(role) {
 function panelTeam(p) {
   if (!S.rosterDraft) { p.append(h('div', 'empty', 'Loading the team…')); loadRoster(); return; }
   const R = S.rosterDraft;
-  p.append(h('div', '', `<h3>Team</h3><p class="note" style="margin-top:4px">Pick which harnesses play each role and the model each runs. Changes save as you make them and apply to agents started from then on. Reviewers always come from a different model family than the author when one is available. You can also ask in the chat, for example "make Claude opus the director".</p>`));
-  const roles = h('div', 'roles'); roleEditor(roles); p.append(roles);
+  p.append(h('div', 'thead', `<h3>Team</h3><p class="note">Who plays each role, on which model. Changes apply to agents started from now on; you can also ask in the chat ("make Claude opus the reviewer").</p>`));
+  p.append(orgChart(R));
+  const pre = h('div', 'presets', '<span>Presets</span>');
+  for (const [label, map] of TEAM_PRESETS) {
+    const b = h('button', 'chip', esc(label)); b.type = 'button';
+    const cur = ROLE_ORDER.every((r) => JSON.stringify([...(R.roles[r].harnesses ?? [])].sort()) === JSON.stringify([...map[r]].sort()));
+    b.setAttribute('aria-pressed', String(cur));
+    b.onclick = () => { for (const r of ROLE_ORDER) { R.roles[r].harnesses = map[r].filter((hn) => families().includes(hn)); R.roles[r].accounts = []; } saveTeam(); schedule(); };
+    pre.append(b);
+  }
+  p.append(pre);
+  const roles = h('div', 'roles cards'); roleEditor(roles); p.append(roles);
   const adv = h('details', 'adv'); adv.append(h('summary', '', 'Specific accounts and sub-agents per role'));
   const accts = [...S.accounts.values()];
   for (const role of ROLE_ORDER) {
@@ -890,6 +921,54 @@ function panelFiles(p) {
   if (f.truncated) p.append(h('p', 'note', `Showing the first 512 KB of ${fmtSize(f.size)}.`));
 }
 
+// ---------- usage: quota of every account ----------
+const inTime = (t) => { const m = Math.round((t - Date.now()) / 60000); return m <= 0 ? 'now' : m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`; };
+function usageRows(box) {
+  const accts = [...S.accounts.values()].sort((a, b) => a.harness.localeCompare(b.harness) || a.id.localeCompare(b.id, undefined, { numeric: true }));
+  if (!accts.length) { box.append(h('div', 'empty', 'No accounts yet.')); return; }
+  let last = null;
+  for (const a of accts) {
+    if (a.harness !== last) { box.append(h('div', 'ug', esc(HLABEL[a.harness] ?? a.harness))); last = a.harness; }
+    const q = a.quota;
+    const row = h('div', `urow${a.enabled === false ? ' off' : ''}`);
+    const state = a.status === 'limited' && a.limitedUntil > Date.now() ? `limited · back in ${inTime(a.limitedUntil)}` : a.authed === false ? 'signed out' : a.enabled === false ? 'not in use' : a.load ? `${a.load} running` : '';
+    row.append(h('div', 'un', `<b>${esc(a.id)}</b>${a.label ? `<small>${esc(a.label)}</small>` : ''}${state ? `<span class="st">${esc(state)}</span>` : ''}${a.slotCap ? `<span class="st">max ${a.slotCap} at once</span>` : ''}`));
+    const w = h('div', 'uw');
+    if (q?.windows?.length) {
+      for (const x of q.windows) {
+        const pct = Math.max(0, Math.min(100, Math.round(x.used * 100)));
+        w.append(h('div', `ubar${pct >= 90 ? ' hot' : pct >= 70 ? ' warm' : ''}`, `<span class="nm">${esc(x.name.replace(/_/g, ' '))}</span><span class="utr"><i style="width:${pct}%"></i></span><span class="pc">${pct}%</span><span class="rs">${x.resetsAt ? inTime(x.resetsAt) : ''}</span>`));
+      }
+    } else if (q?.free) w.append(h('div', 'unote', `free models · ${fmtTok(q.tokens)} tokens in ${q.sessions} sessions`));
+    else w.append(h('div', 'unote', a.harness === 'claude' ? 'read after its next call, or Check Claude below' : 'no reading yet'));
+    if (a.usage?.tokens) w.append(h('div', 'unote', `this session: ${fmtTok(a.usage.tokens)} tokens${a.usage.cost ? ` · $${a.usage.cost.toFixed(2)}` : ''}`));
+    if (a.badModels?.length) w.append(h('div', 'unote', `rejected models: ${esc(a.badModels.map((m) => m || 'its default').join(', '))}`));
+    row.append(w);
+    box.append(row);
+  }
+}
+function openUsage(anchor) {
+  if (S.pop) { S.pop.el.remove(); const same = S.pop.anchor === anchor; S.pop = null; if (same) return; }
+  const el = h('div', 'pop usagepop');
+  const st = { el, anchor, render: () => {
+    el.innerHTML = '';
+    el.append(h('div', 'ph', '<b>Usage</b><span>quota used per account, and when each window resets</span>'));
+    const box = h('div', 'urows'); usageRows(box); el.append(box);
+    const f = h('div', 'pf');
+    const ref = h('button', 'link', 'Refresh'); ref.type = 'button';
+    ref.onclick = async () => { ref.textContent = 'Refreshing…'; try { await call('POST', '/api/usage'); } catch (e) { toast(e.message); } st.render(); };
+    const probe = h('button', 'link', 'Check Claude'); probe.type = 'button'; probe.title = 'Runs one tiny Haiku call per Claude account to read its quota';
+    probe.onclick = async () => { probe.textContent = 'Checking…'; try { await call('POST', '/api/usage?probe=1'); } catch (e) { toast(e.message); } st.render(); };
+    f.append(h('span', 'note', 'Accounts at 90% or more are used last; a used-up account comes back when it resets.'), ref, probe);
+    el.append(f);
+  } };
+  S.pop = st; st.render(); document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  el.style.right = `${Math.max(8, window.innerWidth - r.right)}px`; el.style.top = `${r.bottom + 8}px`;
+  el.style.maxHeight = `${window.innerHeight - r.bottom - 24}px`;
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
+}
+
 // ---------- composer: / commands and @ paths ----------
 /** Every file and folder of the workspace (folders end in /), read through /api/files and cached. */
 let pathIdx = null; let pathIdxDir = null; let pathIdxP = null;
@@ -950,6 +1029,7 @@ const COMMANDS = [
   { name: 'board', hint: 'Open the board', run: () => openPanel('board') },
   { name: 'report', hint: 'Open the report', run: () => openPanel('report') },
   { name: 'files', hint: 'Open the files panel', run: () => openPanel('files') },
+  { name: 'usage', hint: 'Quota used per account', run: () => openUsage($('#usageBtn')) },
   { name: 'harnesses', hint: 'Connect and manage accounts', run: () => openHarnesses() },
   { name: 'copy', hint: 'Copy the director\'s last message', needsChat: true, run: (a, r) => { const m = [...(r.chat ?? [])].reverse().find((c) => c.from === 'director'); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('Copied', false)); } },
   { name: 'help', hint: 'List the commands', run: () => openSuggest('/', true) },
@@ -1081,12 +1161,13 @@ $('#input').addEventListener('click', () => openSuggest());
 $('#input').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('#input')) closeSuggest(); }, 120));
 $('#wsBtn').onclick = wsMenu;
 $('#teamBtn').onclick = (e) => openTeamPop(e.currentTarget);
+$('#usageBtn').onclick = (e) => openUsage(e.currentTarget);
 $('#attachBtn').innerHTML = IC.at;
 $('#attachBtn').onclick = () => { const t = $('#input'); const p = t.selectionStart ?? t.value.length; const pre = t.value.slice(0, p); const ins = `${pre && !/\s$/.test(pre) ? ' ' : ''}@`; t.value = pre + ins + t.value.slice(p); t.focus(); t.setSelectionRange(p + ins.length, p + ins.length); SG.i = 0; openSuggest(); };
 $('#newChat').onclick = () => newChat();
 $('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org.filesShut', S.filesShut); document.body.classList.toggle('files-shut', S.filesShut); };
 document.body.classList.toggle('files-shut', S.filesShut);
-for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
+for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['#usageBtn', 'gauge', 'Usage'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
 $('#newChat').innerHTML = IC.plus; $('#filesUp').innerHTML = IC.refresh; $('#closePanel').innerHTML = IC.x; $('#filesFold .car').innerHTML = IC.chev;
 $('#stopBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); };
 $('#filesUp').onclick = () => { pathIdx = null; S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
@@ -1223,10 +1304,19 @@ function acctState(a) {
   return [a.authMessage ?? 'Not checked', ''];
 }
 function accountRows(box, { compact = false } = {}) {
-  const accts = [...S.accounts.values()];
+  const accts = [...S.accounts.values()].sort((x, y) => x.harness.localeCompare(y.harness) || x.id.localeCompare(y.id, undefined, { numeric: true }));
   if (!accts.length) box.append(h('div', 'empty', 'No accounts yet.'));
+  let group = null;
   for (const a of accts) {
-    const row = h('div', 'arow');
+    if (a.harness !== group) {
+      group = a.harness;
+      const mine = accts.filter((x) => x.harness === group);
+      const on = mine.filter((x) => x.enabled !== false && x.authed !== false).length;
+      const busy = mine.reduce((n, x) => n + (x.load || 0), 0);
+      const hot = mine.filter((x) => x.quota?.used >= 0.9 || (x.status === 'limited' && x.limitedUntil > Date.now())).length;
+      box.append(h('div', 'hgroup', `<b>${esc(HLABEL[group] ?? group)}</b><span>${on} of ${mine.length} ready${busy ? ` · ${busy} running` : ''}${hot ? ` · ${hot} near or at limit` : ''}</span>`));
+    }
+    const row = h('div', `arow${a.enabled === false ? ' off' : ''}`);
     const sw = h('button', 'sw'); sw.type = 'button'; sw.setAttribute('role', 'switch'); sw.setAttribute('aria-checked', String(a.enabled !== false)); sw.title = a.enabled !== false ? 'In use: click to keep work off it' : 'Not in use: click to use it';
     sw.onclick = () => cmd(`account ${a.enabled !== false ? 'disable' : 'enable'} ${a.id}`).catch((e) => toast(e.message));
     const [state, cls] = acctState(a);
@@ -1241,6 +1331,16 @@ function accountRows(box, { compact = false } = {}) {
       rm.dataset.arm = '1'; rm.textContent = 'Confirm remove'; rm.title = 'Its login folder is left on disk';
       setTimeout(() => { if (rm.isConnected && !rm.disabled) { delete rm.dataset.arm; rm.textContent = 'Remove'; } }, 4000);
     }, 'danger'); }
+    const q = a.quota;
+    const meter = h('div', 'ameter');
+    if (q?.windows?.length) for (const x of q.windows.slice(0, compact ? 2 : 4)) {
+      const pct = Math.max(0, Math.min(100, Math.round(x.used * 100)));
+      meter.append(h('div', `ubar${pct >= 90 ? ' hot' : pct >= 70 ? ' warm' : ''}`, `<span class="nm">${esc(x.name.replace(/_/g, ' '))}</span><span class="utr"><i style="width:${pct}%"></i></span><span class="pc">${pct}%</span><span class="rs">${x.resetsAt ? inTime(x.resetsAt) : ''}</span>`));
+    } else if (q?.free) meter.append(h('div', 'unote', `free models · ${fmtTok(q.tokens)} tokens so far`));
+    else meter.append(h('div', 'unote', a.harness === 'claude' ? 'quota shows after its next call' : 'no quota reading yet'));
+    const extra = [a.usage?.tokens ? `${fmtTok(a.usage.tokens)} tokens this session${a.usage.cost ? ` · $${a.usage.cost.toFixed(2)}` : ''}` : '', a.slotCap ? `runs at most ${a.slotCap} at once for now` : '', a.badModels?.length ? `rejected: ${a.badModels.map((m) => m || 'its default model').join(', ')}` : ''].filter(Boolean);
+    if (extra.length) meter.append(h('div', 'unote', esc(extra.join(' · '))));
+    who.append(meter);
     row.append(sw, who, ops);
     const L = S.logins[a.id];
     if (L && !(L.done && L.ok)) {
@@ -1330,3 +1430,8 @@ async function firstRunSetup() {
 
 // start up last, once every function and constant above exists
 connect(); loadRoster(); loadDir(''); initLayout();
+// keep the workspace switcher centred over the chat column, whatever the sidebar and panel widths
+new ResizeObserver(() => {
+  const c = $('#center').getBoundingClientRect(); const t = $('.top').getBoundingClientRect();
+  $('.tc').style.left = `${c.left - t.left + c.width / 2}px`;
+}).observe($('#center'));

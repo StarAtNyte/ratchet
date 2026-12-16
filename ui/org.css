@@ -693,3 +693,62 @@ input.ren { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--
 .suggest .sgi.on, .suggest .sgi:hover { background: var(--hover); }
 .suggest .sgh { text-align: left; }
 .suggest { text-align: left; }
+
+/* usage popover */
+.usagepop { width: 560px; overflow: auto; padding: 12px 14px; }
+.usagepop .ph { display: flex; align-items: baseline; gap: 10px; padding-bottom: 6px; }
+.usagepop .ph b { font-weight: 500; } .usagepop .ph span { font-size: 12px; color: var(--text-3); }
+.usagepop .pf { display: flex; align-items: center; gap: 14px; padding-top: 10px; }
+.usagepop .pf .note { flex: 1; font-size: 11.5px; }
+.ug { font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); padding: 12px 0 4px; }
+.urow { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; padding: 7px 0; box-shadow: 0 -1px 0 var(--line); }
+.urow.off { opacity: 0.55; }
+.urow .un b { display: block; font-weight: 500; font-size: 12.5px; font-family: var(--mono); }
+.urow .un small { display: block; font-size: 11px; color: var(--text-3); }
+.urow .un .st { display: block; font-size: 11px; color: var(--text-2); }
+.uw { display: flex; flex-direction: column; gap: 4px; }
+.ubar { display: grid; grid-template-columns: 120px minmax(0, 1fr) 38px 34px; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-3); }
+.ubar .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ubar .utr { height: 4px; border-radius: 3px; background: var(--line-2); overflow: hidden; }
+.ubar .utr i { display: block; height: 100%; background: var(--text-2); border-radius: 3px; }
+.ubar.warm .utr i { background: #c9b27a; } .ubar.hot .utr i { background: #e5848a; }
+.ubar .pc { text-align: right; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.ubar .rs { text-align: right; font-variant-numeric: tabular-nums; }
+.unote { font-size: 11.5px; color: var(--text-3); }
+
+/* harnesses dialog: grouped accounts with quota */
+.dialog:has(.accts) { width: min(760px, calc(100vw - 32px)); max-height: 86vh; }
+.hgroup { display: flex; align-items: baseline; gap: 10px; padding: 14px 0 6px; }
+.hgroup b { font-weight: 500; font-size: 13px; }
+.hgroup span { font-size: 11.5px; color: var(--text-3); }
+.accts .arow { align-items: start; padding: 10px 0; }
+.accts .arow.off { opacity: 0.6; }
+.accts .arow .sw { margin-top: 2px; }
+.ameter { display: flex; flex-direction: column; gap: 3px; margin-top: 7px; max-width: 420px; }
+.ameter .ubar { grid-template-columns: 110px minmax(0, 1fr) 34px 30px; font-size: 11px; }
+.accts .ops button { font-size: 12px; }
+
+/* team panel: org chart, presets, role cards */
+.thead .note { margin-top: 4px; }
+.orgchart { display: flex; flex-direction: column; align-items: center; gap: 0; margin: 14px 0 6px; padding: 14px; border-radius: 12px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
+.orow { display: flex; gap: 10px; justify-content: center; }
+.olink { width: 1px; height: 12px; background: var(--line-2); }
+.onode { display: flex; flex-direction: column; align-items: center; gap: 1px; min-width: 120px; padding: 6px 12px; border-radius: 9px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line-2); }
+.onode b { font-weight: 500; font-size: 12.5px; }
+.onode span { font-size: 11px; color: var(--text-3); }
+.onode em { font-style: normal; font-size: 10.5px; color: var(--text); }
+.onode.live { box-shadow: inset 0 0 0 1px var(--text-3); }
+.presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 4px; }
+.presets > span { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; margin-right: 4px; }
+.presets .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line-2); }
+.presets .chip:hover { color: var(--text); }
+.presets .chip[aria-pressed="true"] { background: var(--text); color: var(--bg); box-shadow: none; }
+.roles.cards { gap: 8px; margin-top: 8px; }
+.roles.cards .rrow { box-shadow: none; padding: 12px; border-radius: 10px; background: var(--raised); grid-template-columns: 140px minmax(0, 1fr); }
+.rrow .rl .elig { display: block; margin-top: 4px; color: var(--text-2); }
+.presets .chip::before { display: none; content: none; }
+
+/* workspace switcher sits over the middle of the chat column (positioned from JS) */
+.top { position: relative; }
+.top .tc { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+.top .tl { grid-column: 1; } .top .tr { grid-column: 3; }

@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
 
 export const LIMIT_RE = /(usage limit|(?:hit|reached) your (?:weekly |daily |session )?limit|limit reached|rate.?limit|quota|exceeded your|too many requests|\b429\b|credit balance|try again (?:in|at|later))/i;
 
@@ -35,6 +38,45 @@ export function parseReset(text, now = Date.now()) {
     return d.getTime();
   }
   return now + 30 * 60 * 1000;
+}
+
+/**
+ * Quota as {windows: [{name, used (0..1), resetsAt (ms)}], used (the fullest window), resetAt (that window's reset), blocked}.
+ * Claude Code reports it on every call (rate_limit_event); Codex writes it to its session logs.
+ */
+export function claudeQuota(info) {
+  const windows = Object.entries(info.unifiedWindows ?? {}).map(([name, w]) => ({ name, used: Number(w.utilization) || 0, resetsAt: (Number(w.resetsAt) || 0) * 1000, blocked: w.status === 'rejected' }));
+  if (!windows.length && info.rateLimitType) windows.push({ name: info.rateLimitType, used: info.status === 'rejected' ? 1 : 0, resetsAt: (Number(info.resetsAt) || 0) * 1000, blocked: info.status === 'rejected' });
+  return summarise(windows, info.status === 'rejected');
+}
+export function codexQuota(home) {
+  try {
+    const base = join(home, 'sessions');
+    // newest rollout files: sessions/YYYY/MM/DD/rollout-*.jsonl; the latest one that carries rate limits wins
+    const days = [];
+    for (const y of readdirSync(base).filter((x) => /^\d+$/.test(x)).sort().slice(-2)) for (const m of readdirSync(join(base, y)).filter((x) => /^\d+$/.test(x)).sort().slice(-2)) for (const d of readdirSync(join(base, y, m)).filter((x) => /^\d+$/.test(x)).sort().slice(-2)) days.push(join(base, y, m, d));
+    const files = days.slice(-3).flatMap((d) => readdirSync(d).filter((f) => f.endsWith('.jsonl')).map((f) => join(d, f))).map((f) => [f, statSync(f).mtimeMs]).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    let rl = null;
+    for (const [f, mt] of files) {
+      if (Date.now() - mt > 12 * 3600_000) break;
+      const text = readFileSync(f, 'utf8');
+      const at = text.lastIndexOf('"rate_limits":');
+      if (at < 0) continue;
+      const line = text.slice(text.lastIndexOf('\n', at) + 1, (text.indexOf('\n', at) + 1 || text.length + 1) - 1);
+      const find = (o) => (o && typeof o === 'object' ? (o.rate_limits ?? Object.values(o).map(find).find(Boolean)) : null);
+      try { rl = find(JSON.parse(line)); } catch { rl = null; }
+      if (rl) break;
+    }
+    if (!rl) return null;
+    const win = (w, name) => w && { name, used: (Number(w.used_percent) || 0) / 100, resetsAt: (Number(w.resets_at) || 0) * 1000, blocked: Number(w.used_percent) >= 100 };
+    return summarise([win(rl.primary, `${Math.round((rl.primary?.window_minutes ?? 300) / 60)}h`), win(rl.secondary, 'weekly')].filter(Boolean), false);
+  } catch { return null; }
+}
+function summarise(windows, blocked) {
+  if (!windows.length) return null;
+  const top = windows.reduce((a, b) => (b.used > a.used ? b : a));
+  const hard = windows.find((w) => w.blocked);
+  return { windows, used: top.used, resetAt: (hard ?? top).resetsAt, blocked: blocked || !!hard, t: Date.now() };
 }
 
 const short = (s, n = 200) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -74,6 +116,7 @@ export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal
     let errText = '';
     let isError = false;
     let usage = null;
+    let quota = null;
 
     p.on('error', (e) => resolve({ ok: false, text: '', error: `spawn ${cmd}: ${e.message}`, limited: false }));
     p.stdin.on('error', () => {});
@@ -90,6 +133,8 @@ export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal
             if (b.type === 'text' && b.text?.trim()) { lastText = b.text; onLog({ kind: 'text', text: short(b.text, 400) }); }
             else if (b.type === 'tool_use') onLog({ kind: 'tool', text: toolLine(b.name, b.input) });
           }
+        } else if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
+          quota = claudeQuota(ev.rate_limit_info);
         } else if (ev.type === 'result') {
           final = ev.result ?? lastText;
           isError = !!ev.is_error;
@@ -104,17 +149,14 @@ export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal
 
     p.on('close', (code) => {
       const failed = code !== 0 || isError || (!final && !lastText);
-      if (!failed) return resolve({ ok: true, text: final || lastText, usage });
+      if (!failed) return resolve({ ok: true, text: final || lastText, usage, quota });
       const combined = `${errText}\n${final}`;
       const limited = LIMIT_RE.test(combined);
-      resolve({ ok: false, usage, text: final || lastText, limited, resetAt: limited ? parseReset(combined) : 0, error: short(combined.trim() || `exit ${code}`, 500) });
+      resolve({ ok: false, usage, quota, text: final || lastText, limited, resetAt: limited ? (quota?.resetAt || parseReset(combined)) : 0, error: short(combined.trim() || `exit ${code}`, 500) });
     });
   });
 }
 
-import { readFileSync, existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 
 /** Plain-text print-mode CLIs. `{prompt}` in args is replaced; envKey isolates an account's config dir (unverified for non-claude/codex). */
 const BUILTIN_TEXT = {
@@ -189,7 +231,8 @@ async function runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model, effor
       else if (ev.type === 'error') { failed = true; errText += `${ev.message ?? 'error'}\n`; }
     }
   } catch (e) { failed = true; errText += `${e.message}\n`; }
-  if (!failed && final) return { ok: true, text: final, usage };
+  const quota = codexQuota(env?.CODEX_HOME ?? join(homedir(), '.codex'));
+  if (!failed && final) return { ok: true, text: final, usage, quota };
   const limited = LIMIT_RE.test(errText);
-  return { ok: false, usage, text: final, limited, resetAt: limited ? parseReset(errText) : 0, error: short(errText.trim() || 'no output', 500) };
+  return { ok: false, usage, quota, text: final, limited, resetAt: limited ? (quota?.resetAt || parseReset(errText)) : 0, error: short(errText.trim() || 'no output', 500) };
 }

@@ -2,6 +2,13 @@ import { join, isAbsolute, resolve, dirname } from 'node:path';
 import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
 import { runCli } from './harness.mjs';
 import { runMock } from './mock.mjs';
+import { listModels } from './models.mjs';
+
+/** The provider rejected the model (not a quota problem). */
+export const MODEL_RE = /model[^\n]{0,80}(not supported|not found|does not exist|not available|unsupported|is invalid|unknown)|model_not_found|invalid model|unknown model/i;
+/** A brief rate limit (too many requests), as opposed to a used-up quota. */
+const RATE_ONLY_RE = /too many requests|\b429\b|rate.?limit|overloaded|concurren/i;
+const USAGE_RE = /usage limit|quota|weekly|daily|credit|hit your|limit reached|five.hour|session limit/i;
 import { modeRules } from './modes.mjs';
 import { linesFor, difficultyOf, DIFFICULTY, brief, gateVerdict, missingLocalSource, applyStrikes, elo, pairings, cluster } from './methods.mjs';
 
@@ -71,7 +78,7 @@ export class Swarm {
       if (!all.length) throw new Error('no accounts registered (try: account add claude)');
       if (!usable.length) {
         const wake = Math.min(...eligible.map((a) => a.limitedUntil));
-        if (!announced) { onWait(`all accounts limited; waiting until ${new Date(wake).toLocaleTimeString()}`); announced = true; }
+        if (!announced) { onWait(`all accounts limited; waiting until ${new Date(wake).toLocaleTimeString()}`); announced = true; this.emitRaw({ kind: 'pool.wait', until: wake }); }
         await sleep(Math.min(Math.max(wake - Date.now(), 1000), 15_000), signal);
         continue;
       }
@@ -83,7 +90,9 @@ export class Swarm {
         const idle = free.filter((a) => a.load === 0 && a.harness !== pref);
         if (idle.length) pool = idle;
       }
-      const candidates = pool.sort((x, y) => x.load - y.load || x.done - y.done);
+      // accounts close to their quota (90%+ of a window) are used last, so work moves off them before they hit the wall
+      const near = (a) => (a.quota && a.quota.used >= 0.9 && a.quota.resetAt > Date.now() ? 1 : 0);
+      const candidates = pool.sort((x, y) => near(x) - near(y) || x.load - y.load || x.done - y.done);
       if (candidates.length) { const a = candidates[0]; a.load++; return a; }
       await sleep(400, signal);
     }
@@ -134,8 +143,10 @@ export class Swarm {
     }
     let avoid = null;
     const tried = new Set();
+    let handover = ''; // what earlier attempts did, so the next account continues instead of starting over
+    const stallMin = this.settings.stallMin ?? 15;
 
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       let acct;
       try {
         acct = await this.acquire(avoid ? this.other(avoid, spec.allow) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify' || spec.strict === true, spec.allow ?? null,
@@ -148,15 +159,32 @@ export class Swarm {
       this.emit({ kind: 'agent.assign', runId: run.id, agentId: id, harness: acct.harness, account: acct.id, attempt });
       log('sys', `running on ${acct.id}`);
 
+      // the model: the role's choice, else the account's; one the provider rejected for this account is skipped
+      const model = await this.modelFor(acct, spec.models?.[acct.harness] ?? null);
+      const effort = spec.efforts?.[acct.harness] ?? null;
+      if (model.note) log('sys', model.note);
+
       const runner = this.settings.mock ? runMock : runCli;
       const limitMs = (this.settings.agentTimeoutMin ?? 30) * 60000;
       const timer = AbortSignal.timeout(limitMs);
-      let res = await runner({
-        harness: acct.harness, account: spec.models?.[acct.harness] || spec.efforts?.[acct.harness] ? { ...acct, ...(spec.models?.[acct.harness] ? { model: spec.models[acct.harness] } : {}), ...(spec.efforts?.[acct.harness] ? { effort: spec.efforts[acct.harness] } : {}) } : acct, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
-        prompt: spec.prompt, mode: this.settings.mode, signal: AbortSignal.any([run.abort.signal, timer]), onLog: (l) => log(l.kind, l.text),
-      });
-      if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };
+      // watchdog: an agent that shows no activity for stallMin minutes is stopped and its work handed on
+      const stall = new AbortController();
+      let lastAct = Date.now();
+      const trail = [];
+      const watch = stallMin > 0 ? setInterval(() => { if (Date.now() - lastAct > stallMin * 60000) stall.abort(); }, Math.min(30000, stallMin * 15000)) : null;
+      let res;
+      try {
+        res = await runner({
+          harness: acct.harness, account: { ...acct, model: model.id, ...(effort ? { effort } : {}) }, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
+          prompt: handover ? `${spec.prompt}${handover}` : spec.prompt, mode: this.settings.mode, signal: AbortSignal.any([run.abort.signal, timer, stall.signal]),
+          onLog: (l) => { lastAct = Date.now(); if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
+        });
+      } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
+      finally { if (watch) clearInterval(watch); }
+      if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: `stalled: no activity for ${stallMin} min` };
+      else if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };
       if (res.usage) this.addUsage(run, rec, acct, res.usage);
+      if (res.quota) this.pool.setQuota(acct, res.quota);
       if (res.ok) {
         acct.authed = true;
         run.results[id] = { ok: true, text: res.text, harness: acct.harness, account: acct.id };
@@ -167,22 +195,63 @@ export class Swarm {
       if (run.abort.signal.aborted) return this.finish(run, rec, { ...res, error: 'stopped' });
 
       acct.failed++;
+      const err = String(res.error ?? '');
+      // what this attempt got done goes to the next one
+      if (trail.length || res.text) {
+        const extra = (() => { try { return spec.handoverExtra?.() ?? ''; } catch { return ''; } })();
+        handover = `\n\n---\nA colleague (${acct.id}) started this task and stopped before finishing (${err.slice(0, 160) || 'unknown reason'}). Continue from where they left off; do not redo steps that are done, but check anything that looks half-finished.\nTheir last actions:\n${trail.slice(-30).join('\n') || '(none recorded)'}\n${res.text ? `Their last message:\n${String(res.text).slice(-1500)}\n` : ''}${extra ? `${extra}\n` : ''}---`;
+        this.emit({ kind: 'agent.handover', runId: run.id, agentId: id, from: acct.id, steps: trail.length });
+      }
+      if (MODEL_RE.test(err) && !res.limited) {
+        // the provider rejected the model for this account: remember it, retry the same account on another model
+        (acct.badModels ??= new Set()).add(model.id ?? '');
+        this.pool.publish(acct);
+        log('err', `${acct.id} cannot use model ${model.id ?? '(its configured default)'}; retrying with another model`);
+        this.notice(run, `model|${acct.id}|${model.id ?? ''}`, `${acct.id} rejected the model ${model.id ?? 'set in its own config'} (${err.slice(0, 120)}). Ratchet now uses another model on that account; pick one in the Team editor or fix the harness's config to choose it yourself.`);
+        avoid = null;
+        continue;
+      }
       if (res.limited) {
-        this.pool.markLimited(acct, res.resetAt);
-        log('err', `${acct.id} hit its limit (resets ${new Date(res.resetAt).toLocaleString()}); retrying on another account, and it comes back when the limit resets`);
+        if (RATE_ONLY_RE.test(err) && !USAGE_RE.test(err) && !res.quota?.blocked) {
+          this.pool.throttle(acct);
+          log('err', `${acct.id} was rate-limited for running too many agents at once; it now runs fewer for 15 minutes`);
+        } else {
+          this.pool.markLimited(acct, res.resetAt);
+          log('err', `${acct.id} hit its limit (resets ${new Date(res.resetAt).toLocaleString()}); retrying on another account, and it comes back when the limit resets`);
+        }
         this.emit({ kind: 'agent.failover', runId: run.id, agentId: id, from: acct.id });
         avoid = null;
         continue;
       }
       tried.add(acct.id);
-      if (/\b401\b|unauthori[sz]ed|not logged in|authentication required|please (log|sign) ?in|missing bearer|invalid api key/i.test(res.error ?? '')) {
+      if (/\b401\b|unauthori[sz]ed|not logged in|authentication required|please (log|sign) ?in|missing bearer|invalid api key/i.test(err)) {
         acct.authed = false;
         log('err', `${acct.id} is not signed in; skipping it until you sign it in`);
-      } else log('err', res.error ?? 'failed');
+      } else log('err', err || 'failed');
       this.pool.publish(acct);
       avoid = spec.pin ? null : acct.harness; // try the other harness next unless pinned
     }
     return this.finish(run, rec, { ok: false, text: '', error: 'gave up after repeated failures' });
+  }
+
+  /** Something the user should hear about once per run (shown in the chat in organisation mode). */
+  notice(run, key, text) {
+    run.notices ??= new Set();
+    if (run.notices.has(key)) return;
+    run.notices.add(key);
+    this.emit({ kind: 'notice', runId: run.id, key, text });
+    this.onNotice?.(run, text);
+  }
+
+  /** Model for an account: the wanted one, else its default, else the first listed model it has not rejected. */
+  async modelFor(acct, wanted) {
+    const bad = acct.badModels ?? new Set();
+    const own = wanted ?? acct.model ?? null;
+    if (!bad.has(own ?? '')) return { id: own };
+    if (own && !bad.has(acct.model ?? '')) return { id: acct.model ?? null, note: `using ${acct.model ?? 'the default model'} (${own} was rejected for ${acct.id})` };
+    const listed = await listModels(acct.harness, this.pool.list(), { mock: this.settings.mock }).catch(() => []);
+    const alt = listed.find((m) => !bad.has(m.id));
+    return alt ? { id: alt.id, note: `using ${alt.id} (${[...bad].map((b) => b || 'the default').join(', ')} rejected for ${acct.id})` } : { id: own };
   }
 
   /** Graduated sanctions: strike 1 flags the researcher, strike 2 quarantines all its claims. */

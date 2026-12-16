@@ -12,6 +12,7 @@ import { Swarm } from './swarm.mjs';
 import { Org, ROLES } from './org.mjs';
 import { detect, sameDir } from './detect.mjs';
 import { listModels } from './models.mjs';
+import { refreshAll } from './usage.mjs';
 import { Optimizer } from './optimizer.mjs';
 import { ForgeSwarm } from './forge.mjs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
@@ -119,6 +120,10 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   const forge = new ForgeSwarm(swarm);
   const org = new Org(swarm);
   const restored = swarm.restore(RESTORE_LIMIT);
+  // quota of every account that can be read for free, every 5 minutes (Claude's comes with each of its calls)
+  const usageTick = () => refreshAll(pool, { mock }).catch(() => {});
+  setTimeout(usageTick, 3000).unref?.();
+  setInterval(usageTick, 5 * 60_000).unref?.();
   const say = (text, cls = '') => emit({ kind: 'term', text, cls });
 
   // Check non-interactive provider status on startup; never send a test prompt automatically.
@@ -222,6 +227,13 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       const ka = setInterval(() => res.write(': ka\n\n'), 20000);
       req.on('close', () => { clearInterval(ka); clients.delete(res); });
       return;
+    }
+
+    if (url.pathname === '/api/usage') {
+      if (!authed(req, url)) return void res.writeHead(401).end();
+      const probe = req.method === 'POST' && url.searchParams.get('probe') === '1';
+      if (req.method === 'POST') return json(res, 200, { accounts: await refreshAll(pool, { mock, probe }) });
+      return json(res, 200, { accounts: pool.list().map((a) => ({ id: a.id, harness: a.harness, quota: a.quota ?? null })) });
     }
 
     if (url.pathname === '/api/models') {

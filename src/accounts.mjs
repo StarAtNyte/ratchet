@@ -13,7 +13,7 @@ const fresh = (a) => ({ ...a, enabled: a.enabled !== false, status: a.limitedUnt
 export function pub(a) {
   return {
     id: a.id, harness: a.harness, label: a.label ?? null, bin: a.bin ?? null, enabled: a.enabled !== false, model: a.model ?? null, status: a.status, load: a.load, limitedUntil: a.limitedUntil,
-    task: a.task, done: a.done, failed: a.failed, authed: a.authed, checking: !!a.checking, authMessage: a.authMessage ?? null, email: a.email, plan: a.plan, configDir: a.configDir,
+    task: a.task, done: a.done, failed: a.failed, authed: a.authed, quota: a.quota ?? null, usage: a.usage ?? null, slotCap: a.slotCapUntil > Date.now() ? a.slotCap : null, badModels: [...(a.badModels ?? [])], checking: !!a.checking, authMessage: a.authMessage ?? null, email: a.email, plan: a.plan, configDir: a.configDir,
   };
 }
 
@@ -179,7 +179,27 @@ export class AccountPool {
   }
 
   free(a, cap) {
-    return a.limitedUntil <= Date.now() && a.load < cap;
+    // an account that was rate-limited for running too many agents at once runs fewer for a while
+    const c = a.slotCapUntil > Date.now() ? Math.min(cap, a.slotCap) : cap;
+    return a.limitedUntil <= Date.now() && a.load < c;
+  }
+
+  /** Brief rate limit (too many requests at once): cool down a minute and run one agent fewer for 15 minutes. */
+  throttle(a) {
+    const account = this.get(a.id); if (!account) return;
+    account.slotCap = Math.max(1, Math.min(account.slotCapUntil > Date.now() ? account.slotCap : 99, account.load + 1) - 1);
+    account.slotCapUntil = Date.now() + 15 * 60_000;
+    account.limitedUntil = Math.max(account.limitedUntil || 0, Date.now() + 60_000);
+    account.status = 'limited';
+    this.publish(account);
+  }
+
+  /** Latest quota reading from the harness; a blocked window marks the account limited until it resets. */
+  setQuota(a, q) {
+    const account = this.get(a.id); if (!account || !q) return;
+    account.quota = q;
+    if (q.blocked && q.resetAt > Date.now()) { this.markLimited(account, q.resetAt); return; }
+    this.publish(account);
   }
 
   markLimited(a, resetAt) {

@@ -16,7 +16,8 @@
  * workstream, rework attempts per ticket, follow-up waves per workstream and cycles per goal.
  */
 import { basename, join } from 'node:path';
-import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { extractJson } from './swarm.mjs';
 import { modeRules } from './modes.mjs';
 import { HOME } from './accounts.mjs';
@@ -48,6 +49,29 @@ export const SIZES = {
   deep: { workstreams: 6, tickets: 8, rework: 3, waves: 2, cycles: 2 },
 };
 export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+/** Effort for an attempt: from the ticket's difficulty (or the role's setting), one level up per rework. */
+export const EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh'];
+export function effortFor(difficulty, attempt, roleEffort) {
+  const base = EFFORT_LADDER.indexOf(roleEffort) >= 0 ? EFFORT_LADDER.indexOf(roleEffort) : { low: 0, medium: 1, high: 2 }[difficulty] ?? 1;
+  return EFFORT_LADDER[Math.min(EFFORT_LADDER.length - 1, base + Math.max(0, attempt - 1))];
+}
+
+/** What a stopped attempt left in the workspace, for the next attempt: the diff of the ticket's files and its notes. */
+export function changesText(cwd, files, notesDir) {
+  const out = [];
+  try {
+    if (files.length && existsSync(join(cwd, '.git'))) {
+      const d = execFileSync('git', ['-C', cwd, 'diff', '--stat', '--', ...files], { encoding: 'utf8', timeout: 10000 }).trim();
+      if (d) out.push(`Uncommitted changes to the ticket's files (git diff --stat):\n${d.slice(0, 2000)}`);
+    }
+  } catch { /* not a git workspace */ }
+  try {
+    const notes = readdirSync(notesDir).slice(0, 30);
+    if (notes.length) out.push(`Files already in the ticket folder ${notesDir}: ${notes.join(', ')}`);
+  } catch { /* none yet */ }
+  return out.join('\n');
+}
+
 const LIMIT_MAX = { workstreams: 8, tickets: 12, rework: 5, waves: 3, cycles: 10, parallel: 16 };
 const ROSTER_FILE = join(HOME, 'org.json');
 
@@ -103,6 +127,7 @@ export class Org {
   constructor(swarm) {
     this.swarm = swarm;
     this.emit = (ev) => swarm.emit(ev);
+    swarm.onNotice = (run, text) => { if (run.org) this.chat(run, 'director', text, { note: true }); };
   }
 
   get settings() { return this.swarm.settings; }
@@ -151,13 +176,9 @@ export class Org {
 
   /** Tell the user, once per role and harness, that work moved off a harness that ran out. */
   spilled(run, role, from, to) {
-    const O = run.org; O.spills ??= new Set();
-    const key = `${role}|${from}`;
-    if (O.spills.has(key)) return;
-    O.spills.add(key);
     const text = `${from} is out of quota or unavailable, so ${ROLES[role].label.toLowerCase()} work continues on ${to.join(' and ')} until it resets.`;
-    this.msg(run, { from: 'system', to: role, kind: 'note', text });
-    this.chat(run, 'director', text, { note: true });
+    if (!run.notices?.has(`spill|${role}|${from}`)) this.msg(run, { from: 'system', to: role, kind: 'note', text });
+    this.swarm.notice(run, `spill|${role}|${from}`, text);
   }
 
   /** Who is on the team, for prompts: role -> accounts (harness). */
@@ -220,7 +241,8 @@ export class Org {
     const sub = r.subagents > 0 ? `\nYou may use your harness's own sub-agents (for example Claude Code's Task tool) for up to ${r.subagents} parallel sub-tasks when that clearly speeds the work up; you stay responsible for the result.` : '';
     const base = { ...spec, role, pref, strict, prompt: `${spec.prompt}${sub}` };
     const allowIds = r.accounts.length || r.harnesses?.length ? this.eligible(r, this.swarm.pool.list()).map((a) => a.id) : null;
-    base.models = r.models; base.efforts = r.efforts;
+    // a ticket may ask for more effort or a stronger model on rework; the role's settings fill in the rest
+    base.models = { ...r.models, ...(spec.models ?? {}) }; base.efforts = { ...r.efforts, ...(spec.efforts ?? {}) };
     // when the role's own harnesses run out of quota, the work continues on the others (and the user is told once)
     base.spill = true;
     base.onSpill = (from, to) => this.spilled(run, role, from, to);
@@ -559,6 +581,10 @@ export class Org {
       this.msg(run, { from: s.id, to: wid, kind: n > 1 ? 'feedback' : 'brief', ticket: t.id, text: n > 1 ? `Attempt ${n}. ${feedback}` : t.brief });
       const work = await this.call(run, t.role, {
         id: wid, title: `${t.id} ${t.title}${n > 1 ? ` (attempt ${n})` : ''}`, parent: `lead.${s.id}`,
+        // cheap first, stronger only where review found problems: effort climbs one level per rework
+        efforts: { claude: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.claude), codex: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.codex) },
+        models: n > 1 && n === maxAttempts && !O.roster.roles[t.role].models?.claude ? { claude: 'opus' } : {},
+        handoverExtra: () => changesText(this.settings.dir, t.files, dir),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
         prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,

@@ -5,6 +5,8 @@ const TOPICS = [
   'counterexample search', 'literature of adjacent fields', 'formal / symbolic approach',
 ];
 
+const SCENARIO = new Map();
+const DEMO_HIT = new Set();
 const roleOf = (prompt) => /\[\[ROLE:([\w-]+)\]\]/.exec(prompt)?.[1] ?? 'worker';
 
 /** Simulated agent: no CLI, no quota. Mirrors the real result contract. */
@@ -23,8 +25,20 @@ async function runMockInner({ account, prompt, onLog, signal }) {
     onLog({ kind, text });
   };
 
-  if (account.id.endsWith('-2') && account.harness === 'claude' && !account.demoHit) {
-    account.demoHit = true;
+  // test scenarios, chosen by a marker in the prompt; each counts its own calls
+  const sc = /\[\[MOCK:([\w-]+)\]\]/.exec(prompt)?.[1];
+  if (sc) {
+    const key = prompt.split('\n')[0]; const n = (SCENARIO.get(key) ?? 0) + 1; SCENARIO.set(key, n);
+    if (sc === 'stall' && n === 1) { onLog({ kind: 'tool', text: 'Bash make bench' }); await new Promise((_, rej) => signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true })); }
+    if (sc === 'model' && !account.model) return { ok: false, limited: false, error: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." };
+    if (sc === 'crash' && n === 1) { onLog({ kind: 'tool', text: 'Edit src/kernel.py' }); onLog({ kind: 'tool', text: 'Bash pytest -q' }); return { ok: false, limited: false, text: 'Tiling done, tests half run.', error: 'connection reset by peer' }; }
+    if (sc === 'rate' && n === 1) return { ok: false, limited: true, resetAt: Date.now() + 1800_000, error: '429 Too Many Requests: rate limit exceeded' };
+    await sleep(100);
+    return { ok: true, text: /A colleague \(/.test(prompt) ? `continued from the handover (model ${account.model ?? 'default'})` : `done (model ${account.model ?? 'default'}, effort ${account.effort ?? 'default'})` };
+  }
+
+  if (account.id.endsWith('-2') && account.harness === 'claude' && !DEMO_HIT.has(account.id)) {
+    DEMO_HIT.add(account.id);
     await sleep(600);
     return { ok: false, limited: true, resetAt: Date.now() + 75_000, error: 'Claude usage limit reached. Your limit will reset at 3pm.' };
   }

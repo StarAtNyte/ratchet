@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Organisation mode
+- Work keeps moving through failures: an agent that stops partway (limit, crash, timeout, stall) hands its last actions, last message and the ticket's changes to the next account, which continues instead of starting over; a watchdog stops agents with no activity for 15 minutes (`stallMin`); a runner that throws counts as a failed attempt.
+- A model the provider rejects for an account is remembered and the account retries on its default or another listed model; the chat says so once.
+- Brief rate limits (429, too many requests) cool an account down for a minute and lower how many agents it runs for 15 minutes, instead of benching it for 30 minutes.
+- Effort climbs with need: tickets start at an effort from their difficulty and go up one level per rework; the last attempt on Claude uses Opus when the role has no model set.
+- Usage for every harness: Claude Code's 5-hour and 7-day windows from each call, Codex's from its session logs, Antigravity's from `agy usage`, OpenCode's token count; refreshed every 5 minutes and shown in a Usage view in the top bar (/usage) and in Harnesses. Accounts at 90% or more of a window are used last; a blocked window marks the account limited until it resets.
+- Harnesses dialog groups accounts by harness with readiness, running count and quota bars per account. Team panel has an org chart with live counts, presets, and role cards that say how many accounts can play each role.
+- The workspace switcher is centred over the chat column.
 - When a role's harnesses run out of quota (or are signed out or failing), its work continues on the other harnesses instead of waiting, and the chat says so once; reviewers still come from a different model family than the author. Fixed: an account that hit its limit was saved as disabled and never came back after the reset; it now stays in use and returns by itself.
 - README rewritten around organisation mode: the director's triage, roles by harness, model and effort, how work is checked, the chat box (@ paths, / commands), chat management, and the optimiser's trust features. Screenshots in docs/assets/screens.
 - Composer commands: type / for a list (/new, /clear, /rename, /pin, /unpin, /delete, /stop, /mode, /size, /plan, /auto, /team, /model <role> <harness> <model>, /effort <role> <harness> <level>, /cd, /board, /report, /files, /harnesses, /copy, /help), with completion for their arguments, including the models each harness offers. Type @ anywhere for workspace files and folders; picking a folder keeps the list open so you can go deeper.
