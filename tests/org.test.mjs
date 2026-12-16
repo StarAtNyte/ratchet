@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -237,4 +238,21 @@ test('an interrupted chat resumes at ticket level: accepted work stays, no new p
   assert.equal(events.filter((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)).length, plansBefore, 'no re-planning');
   for (const id of accepted) assert.equal(run.org.tickets.get(id).status, 'accepted', `${id} stays accepted`);
   assert.ok([...run.org.tickets.values()].every((t) => ['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status)), 'every ticket is settled');
+});
+
+test('with worktrees, each ticket works in its own copy and only accepted work reaches the workspace', async () => {
+  const { dir, swarm, org } = setup();
+  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  writeFileSync(join(dir, 'README.md'), 'demo\n'); g('init', '-q'); g('add', '-A'); g('commit', '-qm', 'init');
+  swarm.settings.mockWorktrees = true;
+  process.env.RATCHET_HOME ??= mkdtempSync(join(tmpdir(), 'ratchet-home-'));
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => run.status !== 'running', 120000);
+  const ts = [...run.org.tickets.values()];
+  const accepted = ts.filter((t) => t.status === 'accepted');
+  assert.ok(accepted.length, 'some ticket was accepted');
+  for (const t of accepted) assert.ok(existsSync(join(dir, 'work', `${t.id}.txt`)), `${t.id} merged into the workspace`);
+  for (const t of ts.filter((x) => x.status !== 'accepted')) assert.ok(!existsSync(join(dir, 'work', `${t.id}.txt`)), `${t.id} was not merged`);
+  assert.ok(ts.every((t) => !t.tree), 'every worktree is cleaned up');
+  assert.equal(execFileSync('git', ['-C', dir, 'worktree', 'list'], { encoding: 'utf8' }).trim().split('\n').length, 1);
 });

@@ -16,6 +16,7 @@
  * workstream, rework attempts per ticket, follow-up waves per workstream and cycles per goal.
  */
 import { basename, join } from 'node:path';
+import * as wt from './worktree.mjs';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { extractJson } from './swarm.mjs';
@@ -306,7 +307,7 @@ export class Org {
     this.drive(run).catch((e) => {
       this.chat(run, 'director', `The run stopped on an error: ${e.message}`, { error: true });
       this.swarm.end(run, 'failed', e.message);
-    });
+    }).finally(() => this.sweep(run));
   }
 
   /** A user message. While running: forwarded to every later agent and answered by the director. After: starts another cycle. */
@@ -394,7 +395,12 @@ export class Org {
     if (!t) throw new Error('No such ticket.');
     if (!['accept', 'revise', 'reject'].includes(action)) throw new Error('Unknown action.');
     this.msg(run, { from: 'user', to: t.id, kind: 'decision', ticket: t.id, text: `${action}${note ? `: ${note}` : ''}` });
-    if (action === 'accept') { this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' }); return; }
+    if (action === 'accept') {
+      const idle = t.status !== 'working' && t.status !== 'rework' && t.status !== 'review';
+      this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' });
+      if (idle && t.tree) this.settle(run, run.org.streams.find((s) => s.id === t.stream), t).catch(() => {}); // a settled ticket: merge its kept worktree now
+      return;
+    }
     if (action === 'reject') { this.setTicket(run, t, { status: 'rejected', override: 'rejected by you' }); return; }
     if (run.status !== 'running') throw new Error('The run has ended; send a chat message to start another cycle.');
     if (!TERMINAL.has(t.status)) { t.userNote = note; this.msg(run, { from: 'system', to: t.id, kind: 'note', ticket: t.id, text: 'Your note will be added to the next review.' }); return; }
@@ -638,7 +644,7 @@ export class Org {
         const dead = deps.find((d) => TERMINAL.has(d.status) && d.status !== 'accepted');
         if (dead) { this.setTicket(run, t, { status: 'dropped', note: `${dead.id} was not accepted` }); this.msg(run, { from: s.id, to: t.id, kind: 'decision', ticket: t.id, text: `Dropped: depends on ${dead.id}, which was ${dead.status}.` }); continue; }
         if (!deps.every((d) => d.status === 'accepted')) { if (t.status !== 'waiting') this.setTicket(run, t, { status: 'waiting' }); continue; }
-        if (t.files.some((f) => locked.has(f)) || running.size >= parallel) continue;
+        if ((!this.trees(run) && t.files.some((f) => locked.has(f))) || running.size >= parallel) continue;
         t.files.forEach((f) => locked.add(f));
         running.set(t.id, this.ticket(run, s, t).catch((e) => this.setTicket(run, t, { status: 'failed', note: e.message })).finally(() => { t.files.forEach((f) => locked.delete(f)); running.delete(t.id); }));
       }
@@ -651,8 +657,52 @@ export class Org {
     }
   }
 
-  /** Work a ticket: worker submits, a reviewer from another family accepts, asks for rework, or rejects. */
+  /** Whether tickets in this run get their own git worktree (a git workspace, unless turned off with worktrees: false). */
+  trees(run) {
+    if (this.settings.worktrees === false || this.settings.mock && !this.settings.mockWorktrees) return false;
+    run.org.git ??= wt.isRepo(this.settings.dir);
+    return run.org.git;
+  }
+
+  /** Work a ticket in its own worktree when the workspace is a git repo; merge it on acceptance, discard it otherwise. */
   async ticket(run, s, t, note = '') {
+    if (!this.trees(run)) return this.work(run, s, t, note);
+    const repo = this.settings.dir;
+    if (!t.tree || !existsSync(t.tree.path)) {
+      try { t.tree = wt.open(repo, `${run.id}-${t.id}`); this.setTicket(run, t); } catch (e) { t.tree = null; this.chat(run, 'director', `Could not make a worktree for ${t.id} (${clip(e.message, 200)}); it works in the workspace itself.`, { note: true }); return this.work(run, s, t, note); }
+    }
+    try { await this.work(run, s, t, note); } finally { if (!run.abort.signal.aborted || TERMINAL.has(t.status)) await this.settle(run, s, t); }
+  }
+
+  /** Bring an accepted ticket's changes into the workspace, or throw a finished ticket's worktree away. */
+  async settle(run, s, t) {
+    const tree = t.tree; if (!tree || !TERMINAL.has(t.status)) return;
+    const repo = this.settings.dir;
+    if (t.status !== 'accepted') return; // kept until the chat ends, in case you accept it after all
+    let m;
+    try { m = await wt.merge(repo, tree.path, tree.base); } catch (e) { m = { ok: false, conflict: e.message }; }
+    if (m.ok) {
+      wt.close(repo, tree.path); t.tree = null;
+      this.setTicket(run, t, { merged: m.files ?? [] });
+      if (m.files?.length) this.msg(run, { from: 'system', to: s.id, kind: 'note', ticket: t.id, text: `Merged ${t.id} into the workspace${m.threeWay ? ' (three-way)' : ''}: ${m.files.slice(0, 12).join(', ')}${m.files.length > 12 ? ` and ${m.files.length - 12} more` : ''}` });
+    } else {
+      this.setTicket(run, t, { merged: null, note: `accepted, but its changes conflict with the workspace; kept in ${tree.path}` });
+      this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} was accepted but its changes conflict with what is in the workspace now, so they were not applied. The worktree is kept at ${tree.path}.\n${clip(m.conflict ?? '', 400)}` });
+      this.chat(run, 'director', `${t.id} was accepted but could not be merged cleanly; its worktree is kept at ${tree.path} for you to look at.`, { note: true });
+    }
+  }
+
+  /** When a chat ends: throw away the worktrees of tickets that were not accepted (conflicted accepted ones stay). */
+  sweep(run) {
+    if (run.status === 'interrupted' || !run.org) return;
+    for (const t of run.org.tickets.values()) {
+      if (!t.tree || t.status === 'accepted' || (!TERMINAL.has(t.status) && run.status === 'running')) continue;
+      wt.close(this.settings.dir, t.tree.path); t.tree = null; this.setTicket(run, t);
+    }
+  }
+
+  /** Work a ticket: worker submits, a reviewer from another family accepts, asks for rework, or rejects. */
+  async work(run, s, t, note = '') {
     const O = run.org;
     const { limits } = O.roster;
     const signal = run.abort.signal;
@@ -672,10 +722,11 @@ export class Org {
         // cheap first, stronger only where review found problems: effort climbs one level per rework
         efforts: { claude: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.claude), codex: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.codex) },
         models: n > 1 && n === maxAttempts && !O.roster.roles[t.role].models?.claude ? { claude: 'opus' } : {},
-        handoverExtra: () => changesText(this.settings.dir, t.files, dir),
+        handoverExtra: () => (t.tree ? `\nFiles changed so far in this ticket's worktree: ${wt.changedFiles(t.tree.path, t.tree.base).join(', ') || 'none'}\nNotes so far: ${changesText(t.tree.path, [], dir).trim()}` : changesText(this.settings.dir, t.files, dir)),
+        ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};
@@ -696,6 +747,7 @@ export class Org {
       const rid = `${t.id}.r${n}`;
       const rv = await this.call(run, 'reviewer', {
         id: rid, title: `Review ${t.id}${n > 1 ? ` (attempt ${n})` : ''}`, parent: wid, avoidHarness: attempt.harness,
+        ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, from a different model family than the author. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxAttempts}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked"}],"feedback":"specific instructions for the author"}\n\`\`\``,
       });
       if (signal.aborted) return;

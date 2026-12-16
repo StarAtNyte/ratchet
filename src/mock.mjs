@@ -9,6 +9,9 @@ const SCENARIO = new Map();
 const DEMO_HIT = new Set();
 const roleOf = (prompt) => /\[\[ROLE:([\w-]+)\]\]/.exec(prompt)?.[1] ?? 'worker';
 
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 /** Simulated agent: no CLI, no quota. Mirrors the real result contract. */
 export async function runMock(args) {
   const res = await runMockInner(args);
@@ -17,8 +20,13 @@ export async function runMock(args) {
   return { ...res, usage: { input_tokens: Math.floor(tokens * 0.8), output_tokens: Math.floor(tokens * 0.2), cost_usd: +(tokens * 0.000004).toFixed(4) } };
 }
 
-async function runMockInner({ account, prompt, onLog, signal }) {
+async function runMockInner({ account, prompt, onLog, signal, cwd }) {
   const role = roleOf(prompt);
+  // a worker in its own worktree leaves a file there, so merging can be seen end to end
+  if (role === 'org-work' && cwd && /a git worktree at /.test(prompt)) {
+    const id = /assigned you ticket ([\w.-]+):/.exec(prompt)?.[1] ?? 'T';
+    try { mkdirSync(join(cwd, 'work'), { recursive: true }); writeFileSync(join(cwd, 'work', `${id}.txt`), `${id} by ${account.id}\n`); } catch { /* fine */ }
+  }
   const step = async (kind, text, ms = 500 + Math.random() * 900) => {
     if (signal?.aborted) throw new Error('aborted');
     await sleep(ms);

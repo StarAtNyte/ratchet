@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Organisation mode
+- One git worktree per ticket (in a git workspace; `worktrees: false` turns it off): each ticket works and is reviewed in its own copy of the workspace, taken from it as it is (uncommitted and untracked work included). Accepted changes are applied to the workspace, with a three-way merge when another ticket changed the same file in the meantime; rejected work is thrown away when the chat ends (accepting it by hand before then still merges it). A real conflict never leaves markers in the workspace: the worktree is kept and the chat says where. Tickets no longer wait on each other's file locks.
 - Edit files in the Files panel: Edit (or double-click the code) opens an editor; Ctrl/Cmd+S saves. Saves stay inside the workspace, never touch .git, skip binary and large files, and refuse if the file changed on disk since you opened it (an agent may have edited it).
 - Notebooks (.ipynb) show as cells: markdown rendered, code with its outputs (text, errors, images). Double-click a cell to edit its source; saving keeps the outputs.
 - Resume at ticket level: an interrupted chat keeps its accepted tickets and puts unfinished ones back in the queue with their history, without re-planning. Chats interrupted in the last day resume by themselves when Ratchet starts (`autoResume`); otherwise use Resume in the chat's bar, /resume, or just write to it.

@@ -176,7 +176,7 @@ export class Swarm {
       try {
         res = await runner({
           harness: acct.harness, account: { ...acct, model: model.id, ...(effort ? { effort } : {}) }, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
-          prompt: handover ? `${spec.prompt}${handover}` : spec.prompt, mode: this.settings.mode, signal: AbortSignal.any([run.abort.signal, timer, stall.signal]),
+          prompt: handover ? `${spec.prompt}${handover}` : spec.prompt, mode: this.settings.mode, addDirs: spec.addDirs ?? [], signal: AbortSignal.any([run.abort.signal, timer, stall.signal]),
           onLog: (l) => { lastAct = Date.now(); if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
         });
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
