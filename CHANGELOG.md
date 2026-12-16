@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Organisation mode
+- Resume at ticket level: an interrupted chat keeps its accepted tickets and puts unfinished ones back in the queue with their history, without re-planning. Chats interrupted in the last day resume by themselves when Ratchet starts (`autoResume`); otherwise use Resume in the chat's bar, /resume, or just write to it.
+- Desktop notifications when a plan needs approval, a chat finishes, or every account is limited: from the page when its tab is in the background, and through notify-send (osascript on macOS) when no page is open. /notify on|off.
+- Cost estimate and budget: the chat box shows about how many agents and dollars a new chat will take (learned from the workspace's earlier chats), and a Budget cap per chat (/budget). A chat that reaches its budget stops and says so; writing to it continues with the same budget again.
 - Work keeps moving through failures: an agent that stops partway (limit, crash, timeout, stall) hands its last actions, last message and the ticket's changes to the next account, which continues instead of starting over; a watchdog stops agents with no activity for 15 minutes (`stallMin`); a runner that throws counts as a failed attempt.
 - A model the provider rejects for an account is remembered and the account retries on its default or another listed model; the chat says so once.
 - Brief rate limits (429, too many requests) cool an account down for a minute and lower how many agents it runs for 15 minutes, instead of benching it for 30 minutes.

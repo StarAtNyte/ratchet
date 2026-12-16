@@ -256,7 +256,30 @@ export class Org {
   }
 
   // ---------- public API ----------
-  start({ goal, mode = 'research', independence = 'full', size = 'standard' }) {
+  /** Rough size of a chat before it starts: agents from the limits, cost from this workspace's past chats. */
+  estimate(size = 'standard') {
+    const L = { ...this.currentRoster().limits, ...(SIZES[size] ?? {}) };
+    const W = L.workstreams; const T = L.tickets;
+    const agents = Math.round(2 + W * (2 + T * 2 * (1 + 0.6 * Math.min(1, L.rework))) + 1) * Math.max(1, Math.min(L.cycles, 2));
+    let per = 0.25; let n = 0; let cost = 0;
+    try {
+      const base = join(this.settings.dir, '.ratchet', 'runs');
+      for (const f of readdirSync(base).sort().slice(-30)) {
+        try {
+          const m = JSON.parse(readFileSync(join(base, f, 'meta.json'), 'utf8'));
+          if (m.kind !== 'org') continue;
+          const ev = readFileSync(join(base, f, 'events.jsonl'), 'utf8');
+          const starts = (ev.match(/"kind":"agent.start"/g) ?? []).length;
+          const last = [...ev.matchAll(/"runCost":([\d.]+)/g)].at(-1);
+          if (starts && last) { n += starts; cost += Number(last[1]); }
+        } catch { /* skip */ }
+      }
+      if (n >= 10 && cost > 0) per = cost / n;
+    } catch { /* no history */ }
+    return { agents, cost: +(agents * per).toFixed(2), perAgent: +per.toFixed(3), fromHistory: n >= 10 };
+  }
+
+  start({ goal, mode = 'research', independence = 'full', size = 'standard', budget = 0 }) {
     goal = String(goal ?? '').trim();
     if (!goal) throw new Error('Describe the goal first.');
     if (!this.swarm.pool.list().length) throw new Error('No accounts registered (try: account add claude).');
@@ -264,6 +287,7 @@ export class Org {
     this.init(run, goal, independence === 'plan' ? 'plan' : 'full');
     if (SIZES[size]) run.org.roster = { ...run.org.roster, limits: { ...run.org.roster.limits, ...SIZES[size] } };
     run.org.size = SIZES[size] ? size : 'standard';
+    if (Number(budget) > 0) run.costBudget = run.costBudget0 = Math.min(10000, Number(budget));
     this.emit({ kind: 'org.start', runId: run.id, goal, mode: run.mode, independence: run.org.independence, roster: run.org.roster });
     this.chat(run, 'user', goal);
     this.launch(run);
@@ -293,6 +317,12 @@ export class Org {
     if (!text) throw new Error('Empty message.');
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
+    if (run.status === 'interrupted' && this.resumable(run)) {
+      this.chat(run, 'user', text);
+      run.followups.push(text);
+      this.resume(run);
+      return { resumed: true };
+    }
     if (run.status !== 'running') {
       this.chat(run, 'user', text);
       run.abort = new AbortController();
@@ -300,6 +330,8 @@ export class Org {
       run.org.roster = this.currentRoster();
       run.org.goal = `${run.org.goal}\n\nFollow-up from the user: ${text}`;
       run.org.extraCycle = true;
+      // a chat that stopped on its budget continues with the same budget again on top of what it spent
+      if (run.costBudget && (run.usage?.cost ?? 0) >= run.costBudget) run.costBudget = +((run.usage?.cost ?? 0) + (run.costBudget0 ?? run.costBudget)).toFixed(2);
       this.emit({ kind: 'org.reopen', runId: run.id });
       this.launch(run);
       return { reopened: true };
@@ -310,6 +342,29 @@ export class Org {
     this.emit({ kind: 'run.instruction', runId: run.id, text });
     this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
     return { replied: true };
+  }
+
+  /** Unfinished workstreams in the current cycle: a restart can pick them up where they stopped. */
+  resumable(run) {
+    if (!run.org) this.revive(run);
+    const O = run.org;
+    return O.cycle > 0 && O.streams.some((s) => s.cycle === O.cycle && !['complete', 'partial', 'failed'].includes(s.status));
+  }
+
+  /** Continue an interrupted chat at ticket level: accepted tickets stay, unfinished ones run again with their history. */
+  resume(runId) {
+    const run = typeof runId === 'string' ? this.swarm.runs.get(runId) : runId;
+    if (!run || run.kind !== 'org') throw new Error('No such organisation run.');
+    if (run.status === 'running') throw new Error('It is already running.');
+    if (!this.resumable(run)) throw new Error('Nothing unfinished to resume; send a message to start another cycle.');
+    run.abort = new AbortController();
+    run.status = 'running';
+    run.org.roster = this.currentRoster();
+    run.org.resume = true;
+    this.emit({ kind: 'org.reopen', runId: run.id, resumed: true });
+    this.chat(run, 'director', 'Picking up where we stopped: accepted work stays, unfinished tickets continue.', { note: true });
+    this.launch(run);
+    return run;
   }
 
   async reply(run, text) {
@@ -377,6 +432,20 @@ export class Org {
     const { limits } = O.roster;
     const cycles = O.extraCycle ? O.cycle + 1 : limits.cycles;
     O.extraCycle = false;
+    if (O.resume) {
+      O.resume = false;
+      const open = O.streams.filter((s) => s.cycle === O.cycle && !['complete', 'partial', 'failed'].includes(s.status));
+      if (open.length) {
+        this.status(run, 'working', `Resuming ${open.length} workstream${open.length > 1 ? 's' : ''}`);
+        for (const s of open) s.resume = true;
+        const all = O.streams.filter((s) => s.cycle === O.cycle);
+        await Promise.all(open.map((s) => this.stream(run, s, all)));
+        if (signal.aborted) return this.swarm.end(run, 'stopped');
+        const verdict = await this.report(run, all);
+        if (signal.aborted) return this.swarm.end(run, 'stopped');
+        if (verdict === 'met' || O.cycle >= cycles) { this.status(run, 'done', null); return this.swarm.end(run, 'done'); }
+      }
+    }
     while (O.cycle < cycles) {
       O.cycle++;
       const plan = await this.plan(run);
@@ -472,6 +541,16 @@ export class Org {
     const O = run.org;
     const { limits } = O.roster;
     const signal = run.abort.signal;
+    const left = [...O.tickets.values()].filter((t) => t.stream === s.id);
+    if (s.resume && left.length) {
+      // resuming after a restart: keep accepted tickets, put the unfinished ones back in the queue (their attempts stay)
+      s.resume = false;
+      const open = left.filter((t) => !TERMINAL.has(t.status));
+      for (const t of open) this.setTicket(run, t, { status: 'queued', note: t.attempts.length ? `resumed after ${t.attempts.length} attempt(s)` : 'resumed' });
+      this.setStream(run, s, { status: 'active' });
+      this.msg(run, { from: s.id, to: 'team', kind: 'plan', stream: s.id, text: `Resumed: ${left.length - open.length} ticket(s) already settled, ${open.length} back in the queue.` });
+      return this.waves(run, s, open);
+    }
     const others = siblings.filter((x) => x !== s).map((x) => `- ${x.title}: ${x.objective}`).join('\n');
     const leadId = `lead.${s.id}`;
     const res = await this.call(run, 'lead', {
@@ -482,9 +561,18 @@ export class Org {
     const j = res.ok ? extractJson(res.text) : null;
     const specs = (Array.isArray(j?.tickets) ? j.tickets : []).slice(0, limits.tickets);
     if (!specs.length) { this.setStream(run, s, { status: 'failed', summary: res.error ?? 'the lead wrote no tickets' }); return; }
-    let tickets = this.makeTickets(run, s, specs);
+    const tickets = this.makeTickets(run, s, specs);
     this.setStream(run, s, { status: 'active' });
     this.msg(run, { from: s.id, to: 'team', kind: 'plan', stream: s.id, text: tickets.map((t) => `${t.id} [${t.role}] ${t.title}${t.deps.length ? ` (after ${t.deps.join(', ')})` : ''}`).join('\n') });
+    return this.waves(run, s, tickets);
+  }
+
+  /** Run a workstream's tickets wave by wave, with the lead reviewing after each wave and adding follow-ups. */
+  async waves(run, s, tickets) {
+    const O = run.org;
+    const { limits } = O.roster;
+    const signal = run.abort.signal;
+    const leadId = `lead.${s.id}`;
 
     for (let wave = 0; ; wave++) {
       await this.schedule(run, s, tickets, limits.parallel);

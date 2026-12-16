@@ -87,11 +87,40 @@ let pending = false;
 function schedule() { if (pending) return; pending = true; requestAnimationFrame(() => { pending = false; render(); }); }
 setInterval(() => { if (cur()?.status === 'running') schedule(); }, 1000); // live timers
 
+// what a new chat will roughly take, before it starts
+let estKey = null;
+async function loadEstimate() {
+  const size = $('#size').value; const key = `${size}|${S.settings.dir}|${S.roster ? JSON.stringify(S.roster.limits) : ''}`;
+  if (key === estKey) return; estKey = key;
+  try {
+    const e = await call('GET', `/api/org/estimate?size=${size}`);
+    $('#estimate').textContent = `about ${e.agents} agents · ~$${e.cost < 10 ? e.cost.toFixed(2) : Math.round(e.cost)}`;
+    $('#estimate').title = e.fromHistory ? `From this workspace's earlier chats: about $${e.perAgent} per agent. A real chat often stops earlier, when the goal is met.` : 'A rough guess (no earlier chats in this workspace to learn from). A real chat often stops earlier, when the goal is met.';
+  } catch { estKey = null; }
+}
+$('#size').addEventListener('change', () => loadEstimate());
+
+// desktop notifications from the page, when it is in the background
+function alertOf(e) {
+  if (e.restored) return null;
+  const goal = (id) => { const r = S.runs.get(id); return String(r?.title || r?.goal || r?.task || '').split('\n')[0].slice(0, 80); };
+  if (e.kind === 'org.approval' && e.pending) return ['Approval needed', `${goal(e.runId)}: ${e.card?.text ?? 'the director is waiting for you'}`];
+  if (e.kind === 'run.end' && ['done', 'failed'].includes(e.status) && e.note !== 'answered' && S.runs.get(e.runId)?.org) return [e.status === 'done' ? 'Chat finished' : 'Chat stopped on an error', goal(e.runId)];
+  if (e.kind === 'pool.wait') return ['Every account is limited', `Work waits until ${new Date(e.until).toLocaleTimeString()}.`];
+  return null;
+}
+function notifyOf(e) {
+  if (!document.hidden || !('Notification' in window) || Notification.permission !== 'granted' || localStorage.getItem('ratchet.notify') === 'off') return;
+  const a = alertOf(e); if (!a) return;
+  try { const n = new Notification(`Ratchet: ${a[0]}`, { body: a[1], tag: `${e.kind}|${e.runId ?? ''}` }); n.onclick = () => { window.focus(); if (e.runId) select(e.runId); n.close(); }; } catch { /* not allowed here */ }
+}
+function askNotify() { if ('Notification' in window && Notification.permission === 'default' && localStorage.getItem('ratchet.notify') !== 'off') Notification.requestPermission().catch(() => {}); }
+
 function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(token)}`);
   es.onopen = () => { const c = $('#conn'); c.textContent = ''; c.title = 'Connected'; c.className = 'chip ok'; };
   es.onerror = () => { const c = $('#conn'); c.textContent = 'Reconnecting'; c.className = 'chip bad'; };
-  es.onmessage = (m) => { try { onEvent(JSON.parse(m.data)); } catch (err) { console.error(err); } };
+  es.onmessage = (m) => { try { const e = JSON.parse(m.data); onEvent(e); notifyOf(e); } catch (err) { console.error(err); } };
 }
 
 // ---------- api ----------
@@ -392,6 +421,7 @@ function renderRunbar() {
   const reworks = ts.reduce((n, t) => n + Math.max(0, (t.attempts?.length ?? 0) - 1), 0);
   $('#progress').innerHTML = ts.length ? `<span class="bar"><i style="width:${Math.round((100 * c(['accepted'])) / ts.length)}%"></i></span><span><b>${c(['accepted'])}/${ts.length}</b> accepted</span><span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
   $('#stopBtn').hidden = !live;
+  $('#resumeBtn').hidden = r.status !== 'interrupted';
 }
 
 // ---------- the chat ----------
@@ -561,6 +591,9 @@ function renderComposer() {
   $('#mode').closest('.sel').hidden = !fresh;
   $('#indep').closest('.sel').hidden = !fresh;
   $('#size').closest('.sel').hidden = !fresh;
+  $('#budget').closest('.sel').hidden = !fresh;
+  $('#estimate').hidden = !fresh;
+  if (fresh) loadEstimate();
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
   $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
@@ -1017,6 +1050,7 @@ const COMMANDS = [
     if (S.armDelete !== r.id) { S.armDelete = r.id; setTimeout(() => { if (S.armDelete === r.id) S.armDelete = null; }, 6000); toast('Type /delete again within 6 seconds to delete this chat for good.', false); return; }
     S.armDelete = null; if (await chatAct(r.id, { action: 'delete' })) toast('Chat deleted', false);
   } },
+  { name: 'resume', hint: 'Continue an interrupted chat where it stopped', needsChat: true, run: (a, r) => call('POST', '/api/org/resume', { runId: r.id }).catch((e) => toast(e.message)) },
   { name: 'stop', hint: 'Stop the running chat', needsChat: true, run: (a, r) => call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)) },
   { name: 'mode', args: '<mode>', hint: 'Mode for new chats', options: () => modeNames(), run: (a) => setSel('#mode', a, modeNames()) },
   { name: 'size', args: 'quick|standard|deep', hint: 'How big a new chat may grow', options: () => ['quick', 'standard', 'deep'], run: (a) => setSel('#size', a, ['quick', 'standard', 'deep']) },
@@ -1029,6 +1063,12 @@ const COMMANDS = [
   { name: 'board', hint: 'Open the board', run: () => openPanel('board') },
   { name: 'report', hint: 'Open the report', run: () => openPanel('report') },
   { name: 'files', hint: 'Open the files panel', run: () => openPanel('files') },
+  { name: 'budget', args: '<dollars>', hint: 'Spending cap for this chat (or the next one); 0 removes it', run: async (a, r) => {
+    const v = Math.max(0, Number(String(a).replace('$', '')) || 0);
+    if (!r) { const sel = $('#budget'); if (![...sel.options].some((o) => Number(o.value) === v)) { const o = h('option', '', `$${v}`); o.value = String(v); sel.append(o); } sel.value = String(v); toast(v ? `Next chat capped at $${v}` : 'No budget for the next chat', false); return; }
+    try { await call('POST', '/api/org/budget', { runId: r.id, budget: v }); toast(v ? `This chat is capped at $${v}` : 'Budget removed', false); } catch (e) { toast(e.message); }
+  } },
+  { name: 'notify', args: 'on|off', hint: 'Desktop notifications for approvals, finished chats and limits', options: () => ['on', 'off'], run: (a) => { const v = a === 'off' ? 'off' : 'on'; localStorage.setItem('ratchet.notify', v); if (v === 'on') { if ('Notification' in window) Notification.requestPermission().then((p) => toast(p === 'granted' ? 'Notifications on' : 'The browser blocked notifications', p !== 'granted')); } else toast('Notifications off', false); } },
   { name: 'usage', hint: 'Quota used per account', run: () => openUsage($('#usageBtn')) },
   { name: 'harnesses', hint: 'Connect and manage accounts', run: () => openHarnesses() },
   { name: 'copy', hint: 'Copy the director\'s last message', needsChat: true, run: (a, r) => { const m = [...(r.chat ?? [])].reverse().find((c) => c.from === 'director'); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('Copied', false)); } },
@@ -1136,9 +1176,10 @@ async function send() {
   const input = $('#input'); const text = input.value.trim(); if (!text) return;
   closeSuggest();
   if (text.startsWith('/') && !text.startsWith('//')) { input.value = ''; autosize(); await runCommand(text); return; }
+  askNotify(); // first send is a click: the moment a browser allows asking
   const r = cur(); $('#send').disabled = true;
   try {
-    if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value }); select(j.runId); }
+    if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value, budget: Number($('#budget').value) || 0 }); select(j.runId); }
     else await call('POST', '/api/org/say', { runId: r.id, text });
     input.value = ''; S.jump = true; autosize();
   } catch (e) { toast(e.message); } finally { $('#send').disabled = false; }
@@ -1169,6 +1210,7 @@ $('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org
 document.body.classList.toggle('files-shut', S.filesShut);
 for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['#usageBtn', 'gauge', 'Usage'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
 $('#newChat').innerHTML = IC.plus; $('#filesUp').innerHTML = IC.refresh; $('#closePanel').innerHTML = IC.x; $('#filesFold .car').innerHTML = IC.chev;
+$('#resumeBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/resume', { runId: r.id }).catch((e) => toast(e.message)); };
 $('#stopBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); };
 $('#filesUp').onclick = () => { pathIdx = null; S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
 $('#classicLink').href = `/classic?t=${encodeURIComponent(token)}`;

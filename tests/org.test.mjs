@@ -218,3 +218,23 @@ test('when a role\'s harness runs out of quota, its work continues on the others
   assert.equal(run.org.chat.filter((c) => /antigravity is out of quota/.test(c.text) && /director/.test(c.text)).length, 1);
   org.swarm.stop(run.id);
 });
+
+test('an interrupted chat resumes at ticket level: accepted work stays, no new plan', async () => {
+  const { org, events } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => t.status === 'accepted') && [...run.org.tickets.values()].some((t) => !['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status)), 90000);
+  const accepted = [...run.org.tickets.values()].filter((t) => t.status === 'accepted').map((t) => t.id);
+  // a crash: work stops mid-flight, the server comes back, the run is marked interrupted and rebuilt from disk
+  run.abort.abort();
+  await until(() => run.status !== 'running');
+  run.status = 'interrupted';
+  delete run.org;
+  const plansBefore = events.filter((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)).length;
+  assert.ok(org.resumable(run));
+  org.resume(run.id);
+  await until(() => run.status !== 'running', 90000);
+  assert.equal(run.status, 'done');
+  assert.equal(events.filter((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)).length, plansBefore, 'no re-planning');
+  for (const id of accepted) assert.equal(run.org.tickets.get(id).status, 'accepted', `${id} stays accepted`);
+  assert.ok([...run.org.tickets.values()].every((t) => ['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status)), 'every ticket is settled');
+});

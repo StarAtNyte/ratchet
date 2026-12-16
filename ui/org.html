@@ -46,6 +46,7 @@
       <h1 id="chatTitle"></h1>
       <div class="phase"><span class="dot" id="phaseDot"></span><span id="phaseText"></span></div>
       <div class="progress" id="progress"></div>
+      <button type="button" class="ghost" id="resumeBtn" hidden title="Continue where it stopped: accepted work stays, unfinished tickets run again">Resume</button>
       <button type="button" class="ghost danger" id="stopBtn">Stop</button>
     </div>
     <div class="thread" id="thread" aria-live="polite"></div>
@@ -57,7 +58,9 @@
         <button type="button" class="ctl" id="attachBtn" title="Reference a workspace file (@path)" aria-label="Reference a file"></button>
         <label class="sel"><span>Independence</span><select id="indep"><option value="full">Full</option><option value="plan">Approve plans</option></select></label>
         <label class="sel"><span>Size</span><select id="size"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select></label>
+        <label class="sel"><span>Budget</span><select id="budget"><option value="0" selected>None</option><option value="1">$1</option><option value="5">$5</option><option value="20">$20</option><option value="50">$50</option></select></label>
         <button type="button" class="ctl team" id="teamBtn" title="Who plays each role, on which model"></button>
+        <span class="est" id="estimate"></span>
         <span class="hint" id="composerHint"></span>
         <button type="submit" class="send" id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
       </div>

@@ -13,6 +13,7 @@ import { Org, ROLES } from './org.mjs';
 import { detect, sameDir } from './detect.mjs';
 import { listModels } from './models.mjs';
 import { refreshAll } from './usage.mjs';
+import { alertFor, desktop } from './notify.mjs';
 import { Optimizer } from './optimizer.mjs';
 import { ForgeSwarm } from './forge.mjs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
@@ -102,7 +103,10 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
     if (history.length > MAX_EVENTS) history.splice(0, history.length - MAX_EVENTS);
     const data = `data: ${JSON.stringify(e)}\n\n`;
     for (const c of clients) c.write(data);
+    // with no page open, the desktop gets the alert instead (the page shows its own when it is open)
+    if (!clients.size && !mock && settings.notify !== false) { const a = alertFor(e, swarmRef?.runs); if (a) desktop(a); }
   };
+  let swarmRef = null;
 
   quietDefaults();
   const cpus = Number(process.env.RATCHET_CPUS) || Math.max(2, Math.floor(availableParallelism() / 4));
@@ -116,10 +120,20 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   applyCpuLimit(settings.cpus);
   const pool = new AccountPool(emit, { mock });
   const swarm = new Swarm({ pool, emit, settings });
+  swarmRef = swarm;
   const optimizer = new Optimizer(swarm);
   const forge = new ForgeSwarm(swarm);
   const org = new Org(swarm);
   const restored = swarm.restore(RESTORE_LIMIT);
+  // chats that a crash or restart cut off in the last day carry on by themselves, at ticket level
+  if (settings.autoResume !== false) setTimeout(() => {
+    for (const r of swarm.runs.values()) {
+      if (r.kind !== 'org' || r.status !== 'interrupted') continue;
+      const started = (() => { try { return JSON.parse(readFileSync(join(r.root, 'meta.json'), 'utf8')).started ?? 0; } catch { return 0; } })();
+      if (Date.now() - started > 24 * 3600_000) continue;
+      try { if (org.resumable(r)) org.resume(r); } catch { /* left for you to resume */ }
+    }
+  }, 1500).unref?.();
   // quota of every account that can be read for free, every 5 minutes (Claude's comes with each of its calls)
   const usageTick = () => refreshAll(pool, { mock }).catch(() => {});
   setTimeout(usageTick, 3000).unref?.();
@@ -308,6 +322,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       if (!authed(req, url)) return void res.writeHead(401).end();
       try {
         const op = url.pathname;
+        if (op === '/api/org/estimate' && req.method === 'GET') return json(res, 200, org.estimate(['quick', 'deep'].includes(url.searchParams.get('size')) ? url.searchParams.get('size') : 'standard'));
         if (op === '/api/org/roster' && req.method === 'GET') return json(res, 200, { roster: org.currentRoster(), roles: ROLES, harnesses: HARNESSES });
         if (op === '/api/files' && req.method === 'GET') {
           const at = inside(settings.dir, url.searchParams.get('path') ?? '');
@@ -352,7 +367,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         if (op === '/api/org/roster') return json(res, 200, { roster: org.saveRoster(j.roster ?? {}) });
         if (op === '/api/org/start') {
           const mode = MODES[j.mode] ? j.mode : 'research';
-          const run = org.start({ goal: String(j.goal ?? '').slice(0, 10000), mode, independence: j.independence === 'plan' ? 'plan' : 'full', size: ['quick', 'deep'].includes(j.size) ? j.size : 'standard' });
+          const run = org.start({ goal: String(j.goal ?? '').slice(0, 10000), mode, independence: j.independence === 'plan' ? 'plan' : 'full', size: ['quick', 'deep'].includes(j.size) ? j.size : 'standard', budget: Number(j.budget) || 0 });
           return json(res, 200, { runId: run.id });
         }
         const runId = String(j.runId ?? '');
@@ -360,6 +375,8 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         if (op === '/api/org/approve') { org.approve(runId, { ok: !!j.ok, note: String(j.note ?? '').slice(0, 10000) }); return void res.writeHead(204).end(); }
         if (op === '/api/org/ticket') { org.override(runId, String(j.ticket ?? ''), String(j.action ?? ''), String(j.note ?? '').slice(0, 4000)); return void res.writeHead(204).end(); }
         if (op === '/api/org/stop') { swarm.stop(runId); return void res.writeHead(204).end(); }
+        if (op === '/api/org/resume') { org.resume(runId); return void res.writeHead(204).end(); }
+        if (op === '/api/org/budget') { const r = swarm.runs.get(runId); if (!r) return json(res, 404, { error: 'No such chat.' }); r.costBudget = Math.max(0, Math.min(10000, Number(j.budget) || 0)) || null; return void res.writeHead(204).end(); }
         if (op === '/api/org/chat') {
           if (j.action === 'delete') { swarm.remove(runId); return void res.writeHead(204).end(); }
           if (j.action === 'rename') { const title = String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200); swarm.updateMeta(runId, { title: title || null }); return void res.writeHead(204).end(); }
