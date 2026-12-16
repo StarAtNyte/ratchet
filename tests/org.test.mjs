@@ -120,3 +120,31 @@ test('a conversational message is answered directly: no plan, no workstreams, no
   await until(() => run.org.streams.length > 0, 60000);
   swarm.stop(run.id);
 });
+
+test('default team: Antigravity orchestrates, Claude and Codex work and review; roles stay in their families', async () => {
+  const { org, events } = setup();
+  const r = normalizeRoster();
+  assert.deepEqual(r.roles.director.harnesses, ['antigravity']);
+  assert.deepEqual(r.roles.lead.harnesses, ['antigravity']);
+  for (const w of ['researcher', 'engineer', 'reviewer']) assert.deepEqual(r.roles[w].harnesses, ['claude', 'codex']);
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  assert.equal(run.org.roster.limits.workstreams, 1, 'quick size caps the plan');
+  await until(() => run.status !== 'running', 90000);
+  const starts = events.filter((e) => e.kind === 'agent.assign' && e.runId === run.id);
+  const byId = (p) => starts.filter((e) => p.test(e.agentId));
+  assert.ok(byId(/^plan/).every((e) => e.harness === 'antigravity'), 'the director runs on Antigravity');
+  assert.ok(byId(/^lead\./).every((e) => e.harness === 'antigravity'), 'leads run on Antigravity');
+  assert.ok(byId(/^T\d+\.[ar]\d/).length && byId(/^T\d+\.[ar]\d/).every((e) => ['claude', 'codex'].includes(e.harness)), 'workers and reviewers run on Claude or Codex');
+});
+
+test('team changes asked for in chat apply to new agents, with per-harness models', () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'x' });
+  assert.ok(org.applyTeam(run, { reviewer: { harnesses: ['claude'], models: { claude: 'opus' } }, director: { models: { antigravity: 'gemini-pro-orchestrator' } } }));
+  assert.deepEqual(run.org.roster.roles.reviewer.harnesses, ['claude']);
+  assert.equal(run.org.roster.roles.reviewer.models.claude, 'opus');
+  assert.equal(org.currentRoster().roles.director.models.antigravity, 'gemini-pro-orchestrator', 'saved for later chats too');
+  assert.ok(!org.applyTeam(run, { nobody: { harnesses: ['x'] } }), 'unknown roles change nothing');
+  assert.equal(normalizeRoster({ roles: { engineer: { models: { codex: 'bad model; rm -rf' } } } }).roles.engineer.models.codex, undefined, 'model names are validated');
+  org.swarm.stop(run.id);
+});

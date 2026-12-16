@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Organisation mode
+- Conversation is answered directly: a greeting or a question about the workspace gets a reply from the director, with no plan, no workstreams and no cycle used. Only requests that need work start the team.
+- Roles by harness and model: each role (director, lead, researcher, engineer, reviewer) lists which harnesses may play it and the model each runs, with models read from the CLIs (`agy models`, `opencode models`, Codex's model cache). By default Antigravity directs and leads, and Claude Code and Codex research, build and review. You can also change the team from the chat ("make Claude opus the reviewer").
+- Chat box controls: a Team popover (role → harness → model), a Size setting (quick, standard or deep caps on workstreams, tickets, rework and cycles), and an @ file finder that inserts workspace paths into the message. `--model` now also reaches Antigravity and OpenCode.
 - New main page: a three-pane workspace where you chat with a director that runs an organisation of agents. On the left are chats, the work tree and files; the centre holds the conversation with foldable org activity; the right has Ticket, Board, Team, Files and Report tabs. The previous dashboard moved to `/classic`.
 - Roles: the director plans workstreams and signs off, project leads write tickets with acceptance criteria and review their workstream, researchers and engineers do the work, and reviewers from another model family accept it, send it back for rework or reject it.
 - Ticket state machine with capped rework. The last attempt is rotated to another harness, and rejections escalate to the lead for re-scoping. Dependencies, file locks and drop-on-failed-dependency rules apply.

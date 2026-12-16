@@ -193,7 +193,41 @@ const IC = {
   folder: I('<path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"/>'),
   open: I('<path d="M2 5V3.5C2 2.7 2.7 2 3.5 2h3l1.5 1.5h4.5c.8 0 1.5.7 1.5 1.5V6M1.5 7h13l-1.3 6.2c-.1.5-.5.8-1 .8H3.8c-.5 0-.9-.3-1-.8L1.5 7z"/>'),
   term: I('<path d="M3 5l3 3-3 3M8 11h5"/>'),
+  at: I('<circle cx="8" cy="8" r="2.6"/><path d="M10.6 8v1.2a1.9 1.9 0 003.8 0V8a6.4 6.4 0 10-2.5 5.1"/>'),
 };
+/** A quick file finder: inserts @path into the message so the director knows which files you mean. */
+async function openFilePick(anchor) {
+  if (S.pop) { S.pop.el.remove(); const same = S.pop.anchor === anchor; S.pop = null; if (same) return; }
+  const el = h('div', 'pop filepop');
+  const q = h('input'); q.placeholder = 'Find a file…'; q.spellcheck = false;
+  const list = h('div', 'flist');
+  el.append(q, list);
+  const st = { el, anchor, files: null };
+  S.pop = st; document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  el.style.left = `${Math.max(8, r.left)}px`; el.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  const all = []; const walk = async (path, depth) => {
+    if (depth > 3 || all.length > 1500) return;
+    let entries = S.files.get(path);
+    if (!entries) { try { entries = (await call('GET', `/api/files?path=${encodeURIComponent(path)}`)).entries; S.files.set(path, entries); } catch { return; } }
+    for (const e of entries) { const full = path ? `${path}/${e.name}` : e.name; if (e.dir) { if (!e.name.startsWith('.')) await walk(full, depth + 1); } else all.push(full); }
+  };
+  const show = () => {
+    const t = q.value.trim().toLowerCase();
+    const hits = all.filter((f) => !t || f.toLowerCase().includes(t)).slice(0, 40);
+    list.innerHTML = '';
+    for (const f of hits) {
+      const b = h('button', 'mi', `<span class="ic">${ICON.file}</span><span class="nm">${esc(f.split('/').pop())}</span><span class="pth">${esc(f)}</span>`); b.type = 'button';
+      b.onclick = () => { const i = $('#input'); i.value = `${i.value}${i.value && !/\s$/.test(i.value) ? ' ' : ''}@${f} `; autosize(); el.remove(); S.pop = null; i.focus(); };
+      list.append(b);
+    }
+    if (!hits.length) list.append(h('div', 'empty', all.length ? 'No match' : 'Loading files…'));
+  };
+  q.oninput = show; q.onkeydown = (e) => { if (e.key === 'Enter') list.querySelector('.mi')?.click(); if (e.key === 'Escape') { el.remove(); S.pop = null; } };
+  show(); q.focus();
+  await walk('', 0); show();
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
+}
 
 function wsMenu() {
   const old = $('.menu'); if (old) { old.remove(); return; }
@@ -465,6 +499,8 @@ function renderComposer() {
   const fresh = !r;
   $('#mode').closest('.sel').hidden = !fresh;
   $('#indep').closest('.sel').hidden = !fresh;
+  $('#size').closest('.sel').hidden = !fresh;
+  $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   $('#input').placeholder = fresh ? 'Describe the goal. The director plans it, the team does it, reviewers check it…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
   $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
 }
@@ -472,6 +508,99 @@ function renderComposer() {
 function fillModes() {
   const sel = $('#mode'); if (sel.options.length) return;
   for (const m of S.modes.length ? S.modes : [{ id: 'research', label: 'Research' }]) { const o = h('option', '', esc(m.label)); o.value = m.id; o.title = m.summary ?? ''; sel.append(o); }
+}
+
+// ---------- team: which harness plays each role, and on which model ----------
+const ROLE_ORDER = ['director', 'lead', 'researcher', 'engineer', 'reviewer'];
+const ROLE_NOTE = { director: 'plans, decides, reports', lead: 'turns workstreams into tickets', researcher: 'reads, analyses, experiments', engineer: 'builds and measures', reviewer: 'checks work from another model family' };
+S.models = new Map();
+async function loadModels(hn) {
+  if (S.models.has(hn)) return;
+  S.models.set(hn, null);
+  try { const j = await call('GET', `/api/models?harness=${encodeURIComponent(hn)}`); S.models.set(hn, j.models); } catch { S.models.set(hn, []); }
+  schedule(); S.pop?.render?.();
+}
+const families = () => [...new Set([...S.accounts.values()].filter((a) => a.enabled !== false).map((a) => a.harness))].sort((a, b) => ['antigravity', 'claude', 'codex', 'opencode'].indexOf(a) - ['antigravity', 'claude', 'codex', 'opencode'].indexOf(b));
+const short = (hn) => ({ antigravity: 'agy', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', gemini: 'Gemini' }[hn] ?? hn);
+let saveT = null;
+function saveTeam() {
+  S.rosterDirty = true;
+  clearTimeout(saveT);
+  saveT = setTimeout(async () => {
+    try { const j = await call('POST', '/api/org/roster', { roster: S.rosterDraft }); S.roster = j.roster; S.rosterDraft = structuredClone(j.roster); S.rosterDirty = false; schedule(); S.pop?.render?.(); }
+    catch (e) { toast(e.message); }
+  }, 350);
+}
+function teamSummary() {
+  const R = S.rosterDraft; if (!R) return 'Team';
+  const fam = (role) => (R.roles[role].harnesses?.length ? R.roles[role].harnesses : ['any']).map(short);
+  const lead = [...new Set([...fam('director'), ...fam('lead')])].join(', ');
+  const work = [...new Set([...fam('researcher'), ...fam('engineer')])].join(', ');
+  return `${lead} leads · ${work} work`;
+}
+/** Role rows: harness chips (who may play it) and, per chosen harness, the model it runs. */
+function roleEditor(box) {
+  const R = S.rosterDraft;
+  if (!R) { box.append(h('div', 'empty', 'Loading the team…')); loadRoster(); return; }
+  const fams = families();
+  if (!fams.length) { box.append(h('div', 'empty', 'No accounts connected yet. Use Harnesses in the top bar.')); return; }
+  for (const role of ROLE_ORDER) {
+    const rr = R.roles[role];
+    rr.harnesses ??= []; rr.models ??= {};
+    const row = h('div', 'rrow');
+    row.append(h('div', 'rl', `<b>${ROLE_LABEL[role]}</b><small>${ROLE_NOTE[role]}</small>`));
+    const right = h('div', 'rr');
+    const chips = h('div', 'hchips');
+    const any = !rr.harnesses.length && !rr.accounts?.length;
+    for (const hn of fams) {
+      const on = rr.harnesses.includes(hn);
+      const n = [...S.accounts.values()].filter((a) => a.harness === hn && a.enabled !== false).length;
+      const c = h('button', 'hchip', `${esc(short(hn))}<span class="n">${n}</span>`); c.type = 'button'; c.setAttribute('aria-pressed', String(on));
+      c.title = `${HLABEL[hn] ?? hn}: ${n} account${n === 1 ? '' : 's'}`;
+      c.onclick = () => { rr.accounts = []; rr.harnesses = on ? rr.harnesses.filter((x) => x !== hn) : [...rr.harnesses, hn]; saveTeam(); schedule(); S.pop?.render?.(); };
+      chips.append(c);
+    }
+    if (any) chips.append(h('span', 'anyn', 'any harness'));
+    if (rr.accounts?.length) chips.append(h('span', 'anyn', `only ${esc(rr.accounts.join(', '))}`));
+    right.append(chips);
+    const shown = rr.harnesses.length ? rr.harnesses : [];
+    if (shown.length) {
+      const ms = h('div', 'mrow');
+      for (const hn of shown) {
+        loadModels(hn);
+        const list = S.models.get(hn);
+        const l = h('label', 'msel', `<span>${esc(short(hn))}</span>`);
+        const sel = h('select');
+        const cur = rr.models[hn] ?? '';
+        const opts = [['', 'default model'], ...(list ?? []).map((m) => [m.id, m.label && m.label !== m.id ? `${m.label}` : m.id])];
+        if (cur && !opts.some(([id]) => id === cur)) opts.push([cur, cur]);
+        for (const [id, label] of opts) { const o = h('option', '', esc(label)); o.value = id; if (id === cur) o.selected = true; sel.append(o); }
+        if (list === null) { const o = h('option', '', 'loading…'); o.disabled = true; sel.append(o); }
+        sel.onchange = () => { if (sel.value) rr.models[hn] = sel.value; else delete rr.models[hn]; saveTeam(); };
+        l.append(sel); ms.append(l);
+      }
+      right.append(ms);
+    }
+    row.append(right);
+    box.append(row);
+  }
+}
+function openTeamPop(anchor) {
+  if (S.pop) { S.pop.el.remove(); const same = S.pop.anchor === anchor; S.pop = null; if (same) return; }
+  const el = h('div', 'pop teampop');
+  const st = { el, anchor, render: () => {
+    el.innerHTML = '';
+    el.append(h('div', 'ph', '<b>Team</b><span>who plays each role, on which model</span>'));
+    const box = h('div', 'roles'); roleEditor(box); el.append(box);
+    const f = h('div', 'pf'); const more = h('button', 'link', 'Accounts, sub-agents and limits'); more.type = 'button'; more.onclick = () => { el.remove(); S.pop = null; openPanel('team'); };
+    f.append(h('span', 'note', 'Saved for new agents. You can also just ask in the chat, e.g. "use Codex for reviewers".'), more); el.append(f);
+  } };
+  S.pop = st; st.render(); document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 528))}px`;
+  el.style.maxHeight = `${Math.max(240, r.top - 24)}px`;
+  el.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
 }
 
 // ---------- right panel ----------
@@ -569,38 +698,30 @@ function rosterAccounts(role) {
 function panelTeam(p) {
   if (!S.rosterDraft) { p.append(h('div', 'empty', 'Loading the team…')); loadRoster(); return; }
   const R = S.rosterDraft;
-  p.append(h('div', '', `<h3>Team</h3><p class="note" style="margin-top:4px">Choose which accounts play each role. With none chosen a role may use any signed-in account. Reviewers are always picked from a different model family than the author when one is available. Sub-agents lets a harness fan out internally (Claude Code's Task tool) on top of Ratchet's own parallelism.</p>`));
-  const running = new Map();
-  for (const r of S.runs.values()) for (const a of r.agents.values()) if (a.status === 'running') running.set(a.role, (running.get(a.role) ?? 0) + 1);
+  p.append(h('div', '', `<h3>Team</h3><p class="note" style="margin-top:4px">Pick which harnesses play each role and the model each runs. Changes save as you make them and apply to agents started from then on. Reviewers always come from a different model family than the author when one is available. You can also ask in the chat, for example "make Claude opus the director".</p>`));
+  const roles = h('div', 'roles'); roleEditor(roles); p.append(roles);
+  const adv = h('details', 'adv'); adv.append(h('summary', '', 'Specific accounts and sub-agents per role'));
   const accts = [...S.accounts.values()];
-  for (const role of ['director', 'lead', 'researcher', 'engineer', 'reviewer']) {
+  for (const role of ROLE_ORDER) {
     const rr = R.roles[role];
-    const box = h('div', 'role'); box.style.setProperty('--rc', RCOLOR(role));
-    box.append(h('div', 'rh', `<b>${esc(S.roles[role]?.label ?? ROLE_LABEL[role])}</b><small></small>${running.get(role) ? `<span class="live">${running.get(role)} working</span>` : ''}`));
-    box.append(h('p', '', esc(S.roles[role]?.summary ?? '')));
+    const box = h('div', 'role');
+    box.append(h('div', 'rh', `<b>${ROLE_LABEL[role]}</b><small>${rr.accounts.length ? 'only these accounts' : 'any account of its harnesses'}</small>`));
     const picks = h('div', 'picks');
-    if (!accts.length) picks.append(h('span', 'note', 'No accounts yet. Use Harnesses in the top bar to connect them.'));
     for (const a of accts) {
       const on = rr.accounts.includes(a.id);
-      const b = h('button', `pick${a.enabled === false || a.authed === false ? ' off' : ''}`, esc(a.id));
-      b.type = 'button'; b.style.setProperty('--c', HCOLOR(a.harness)); b.setAttribute('aria-pressed', String(on));
-      b.title = `${a.harness} · ${a.status}${a.authed === false ? ' · signed out' : ''}${a.load ? ` · ${a.load} running` : ''}`;
-      b.onclick = () => { rr.accounts = on ? rr.accounts.filter((x) => x !== a.id) : [...rr.accounts, a.id]; S.rosterDirty = true; schedule(); };
+      const b = h('button', `pick${a.enabled === false || a.authed === false ? ' off' : ''}`, esc(a.id)); b.type = 'button'; b.setAttribute('aria-pressed', String(on));
+      b.title = `${a.harness}${a.authed === false ? ' · signed out' : ''}`;
+      b.onclick = () => { rr.accounts = on ? rr.accounts.filter((x) => x !== a.id) : [...rr.accounts, a.id]; saveTeam(); schedule(); };
       picks.append(b);
     }
     box.append(picks);
-    const opts = h('div', 'opts');
-    const hs = h('label', 'sel', '<span>Prefer</span>'); const sel = h('select');
-    for (const hn of ['any', ...S.harnesses]) { const o = h('option', '', esc(hn)); o.value = hn; if (hn === rr.harness) o.selected = true; sel.append(o); }
-    sel.onchange = () => { rr.harness = sel.value; S.rosterDirty = true; };
-    hs.append(sel); opts.append(hs);
     if (role !== 'director' && role !== 'lead') {
-      const sl = h('label', 'sel', '<span>Sub-agents</span>'); const n = h('input'); n.type = 'number'; n.min = 0; n.max = 8; n.value = rr.subagents;
-      n.onchange = () => { rr.subagents = Number(n.value) || 0; S.rosterDirty = true; };
-      sl.append(n); opts.append(sl);
+      const opts = h('div', 'opts'); const sl = h('label', 'sel', '<span>Sub-agents</span>'); const n = h('input'); n.type = 'number'; n.min = 0; n.max = 8; n.value = rr.subagents;
+      n.onchange = () => { rr.subagents = Number(n.value) || 0; saveTeam(); }; sl.append(n); opts.append(sl); box.append(opts);
     }
-    box.append(opts); p.append(box);
+    adv.append(box);
   }
+  p.append(adv);
   p.append(h('h4', '', 'Accounts'));
   const acctBox = h('div', 'accts'); accountRows(acctBox, { compact: true }); p.append(acctBox);
   const det = h('div', 'actions'); const db = h('button', 'btn', 'Detect and connect harnesses…'); db.type = 'button'; db.onclick = openHarnesses; det.append(db); p.append(det);
@@ -609,15 +730,10 @@ function panelTeam(p) {
   const LBL = { workstreams: 'Workstreams per cycle', tickets: 'Tickets per wave', rework: 'Rework attempts', waves: 'Follow-up waves', cycles: 'Cycles per goal', parallel: 'Parallel tickets per stream' };
   for (const [k, label] of Object.entries(LBL)) {
     const l = h('label', '', `<span>${label}</span>`); const n = h('input'); n.type = 'number'; n.min = 0; n.value = R.limits[k];
-    n.onchange = () => { R.limits[k] = Number(n.value); S.rosterDirty = true; };
+    n.onchange = () => { R.limits[k] = Number(n.value); saveTeam(); };
     l.append(n); lim.append(l);
   }
   p.append(lim);
-  const act = h('div', 'actions');
-  const save = h('button', 'primary', 'Save team'); save.type = 'button';
-  save.onclick = async () => { try { const j = await call('POST', '/api/org/roster', { roster: S.rosterDraft }); S.roster = j.roster; S.rosterDraft = structuredClone(j.roster); S.rosterDirty = false; toast('Team saved. It applies to runs started from now on.', false); schedule(); } catch (e) { toast(e.message); } };
-  const reset = h('button', 'ghost', 'Discard changes'); reset.type = 'button'; reset.onclick = () => { S.rosterDraft = structuredClone(S.roster); S.rosterDirty = false; schedule(); };
-  act.append(save, reset); p.append(act);
 }
 async function loadRoster() {
   if (S.rosterLoading) return; S.rosterLoading = true;
@@ -704,7 +820,7 @@ async function send() {
   const input = $('#input'); const text = input.value.trim(); if (!text) return;
   const r = cur(); $('#send').disabled = true;
   try {
-    if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value }); select(j.runId); }
+    if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value }); select(j.runId); }
     else await call('POST', '/api/org/say', { runId: r.id, text });
     input.value = ''; S.jump = true; autosize();
   } catch (e) { toast(e.message); } finally { $('#send').disabled = false; }
@@ -715,6 +831,9 @@ $('#composer').addEventListener('submit', (e) => { e.preventDefault(); send(); }
 $('#input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
 $('#input').addEventListener('input', autosize);
 $('#wsBtn').onclick = wsMenu;
+$('#teamBtn').onclick = (e) => openTeamPop(e.currentTarget);
+$('#attachBtn').innerHTML = IC.at;
+$('#attachBtn').onclick = (e) => openFilePick(e.currentTarget);
 $('#newChat').onclick = () => newChat();
 $('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org.filesShut', S.filesShut); document.body.classList.toggle('files-shut', S.filesShut); };
 document.body.classList.toggle('files-shut', S.filesShut);

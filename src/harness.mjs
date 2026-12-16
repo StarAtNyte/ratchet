@@ -59,7 +59,7 @@ function lineSplitter(onLine) {
  */
 export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal }) {
   if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model });
-  if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin });
+  if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin, model: account?.model });
   const cmd = account?.bin || 'claude';
   const args = ['-p', '--output-format', 'stream-json', '--verbose', ...(account?.model ? ['--model', account.model] : []),
     ...(mode === 'yolo' ? ['--dangerously-skip-permissions'] : ['--permission-mode', 'acceptEdits', '--allowedTools', 'Read Write Edit Glob Grep WebSearch WebFetch Bash Task'])];
@@ -142,10 +142,13 @@ export function mergeEnv(extra = {}) {
 export const HARNESSES = ['claude', 'codex', ...Object.keys(TEXT)];
 export const ENV_KEY = { claude: 'CLAUDE_CONFIG_DIR', codex: 'CODEX_HOME', ...Object.fromEntries(Object.entries(TEXT).map(([k, d]) => [k, d.envKey])) };
 
-function runText(name, { env, cwd, prompt, mode, onLog, signal, bin }) {
+function runText(name, { env, cwd, prompt, mode, onLog, signal, bin, model }) {
   const def = TEXT[name];
+  let args = def.args(prompt, mode === 'yolo');
+  // agy, gemini and opencode all take --model; opencode wants it after its subcommand
+  if (model) args = name === 'opencode' ? [args[0], '--model', model, ...args.slice(1)] : ['--model', model, ...args];
   return new Promise((resolve) => {
-    const p = spawn(bin || def.cmd, def.args(prompt, mode === 'yolo'), { cwd, env: mergeEnv(env), stdio: ['ignore', 'pipe', 'pipe'], signal });
+    const p = spawn(bin || def.cmd, args, { cwd, env: mergeEnv(env), stdio: ['ignore', 'pipe', 'pipe'], signal });
     let out = ''; let err = '';
     p.on('error', (e) => resolve({ ok: false, text: '', error: `spawn ${def.cmd}: ${e.message}`, limited: false }));
     p.stdout.setEncoding('utf8');

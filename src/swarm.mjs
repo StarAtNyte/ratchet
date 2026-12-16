@@ -131,7 +131,7 @@ export class Swarm {
       const limitMs = (this.settings.agentTimeoutMin ?? 30) * 60000;
       const timer = AbortSignal.timeout(limitMs);
       let res = await runner({
-        harness: acct.harness, account: acct, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
+        harness: acct.harness, account: spec.models?.[acct.harness] ? { ...acct, model: spec.models[acct.harness] } : acct, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
         prompt: spec.prompt, mode: this.settings.mode, signal: AbortSignal.any([run.abort.signal, timer]), onLog: (l) => log(l.kind, l.text),
       });
       if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };

@@ -11,6 +11,7 @@ import { AccountPool, HOME, codexIdentity } from './accounts.mjs';
 import { Swarm } from './swarm.mjs';
 import { Org, ROLES } from './org.mjs';
 import { detect, sameDir } from './detect.mjs';
+import { listModels } from './models.mjs';
 import { Optimizer } from './optimizer.mjs';
 import { ForgeSwarm } from './forge.mjs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
@@ -223,6 +224,13 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       return;
     }
 
+    if (url.pathname === '/api/models') {
+      if (!authed(req, url)) return void res.writeHead(401).end();
+      const h = String(url.searchParams.get('harness') ?? '');
+      if (!/^[\w-]{1,32}$/.test(h)) return json(res, 400, { error: 'harness?' });
+      return json(res, 200, { harness: h, models: await listModels(h, pool.list(), { mock }) });
+    }
+
     if (url.pathname === '/api/workspaces') {
       if (!authed(req, url)) return void res.writeHead(401).end();
       // every recent workspace with its organisation chats, read from run metadata so unopened workspaces list them too
@@ -332,7 +340,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         if (op === '/api/org/roster') return json(res, 200, { roster: org.saveRoster(j.roster ?? {}) });
         if (op === '/api/org/start') {
           const mode = MODES[j.mode] ? j.mode : 'research';
-          const run = org.start({ goal: String(j.goal ?? '').slice(0, 10000), mode, independence: j.independence === 'plan' ? 'plan' : 'full' });
+          const run = org.start({ goal: String(j.goal ?? '').slice(0, 10000), mode, independence: j.independence === 'plan' ? 'plan' : 'full', size: ['quick', 'deep'].includes(j.size) ? j.size : 'standard' });
           return json(res, 200, { runId: run.id });
         }
         const runId = String(j.runId ?? '');

@@ -33,13 +33,19 @@ const WORKER_ROLES = ['researcher', 'engineer'];
 
 export const DEFAULT_ROSTER = {
   roles: {
-    director: { accounts: [], harness: 'claude', subagents: 0 },
-    lead: { accounts: [], harness: 'claude', subagents: 0 },
-    researcher: { accounts: [], harness: 'any', subagents: 2 },
-    engineer: { accounts: [], harness: 'codex', subagents: 2 },
-    reviewer: { accounts: [], harness: 'any', subagents: 0 },
+    // Antigravity orchestrates (director and leads); Claude Code and Codex do and review the work
+    director: { accounts: [], harnesses: ['antigravity'], harness: 'antigravity', models: {}, subagents: 0 },
+    lead: { accounts: [], harnesses: ['antigravity'], harness: 'antigravity', models: {}, subagents: 0 },
+    researcher: { accounts: [], harnesses: ['claude', 'codex'], harness: 'any', models: {}, subagents: 2 },
+    engineer: { accounts: [], harnesses: ['claude', 'codex'], harness: 'codex', models: {}, subagents: 2 },
+    reviewer: { accounts: [], harnesses: ['claude', 'codex'], harness: 'any', models: {}, subagents: 0 },
   },
   limits: { workstreams: 4, tickets: 5, rework: 2, waves: 1, cycles: 1, parallel: 4 },
+};
+/** Per-chat effort presets over the team's limits (standard keeps the saved limits). */
+export const SIZES = {
+  quick: { workstreams: 1, tickets: 3, rework: 1, waves: 1, cycles: 1 },
+  deep: { workstreams: 6, tickets: 8, rework: 3, waves: 2, cycles: 2 },
 };
 const LIMIT_MAX = { workstreams: 8, tickets: 12, rework: 5, waves: 3, cycles: 10, parallel: 16 };
 const ROSTER_FILE = join(HOME, 'org.json');
@@ -56,6 +62,9 @@ export function normalizeRoster(r = {}, accountIds = null) {
     out.roles[id] = {
       accounts: list(g.accounts).filter((a) => /^[\w.-]{1,64}$/.test(a) && (!accountIds || accountIds.includes(a))),
       harness: typeof g.harness === 'string' && /^[\w-]{1,32}$/.test(g.harness) ? g.harness : d.harness,
+      // which harness families may play the role (empty = any); and the model to run on each
+      harnesses: (g.harnesses === undefined ? d.harnesses : list(g.harnesses)).filter((h) => /^[\w-]{1,32}$/.test(h)).slice(0, 8),
+      models: Object.fromEntries(Object.entries(g.models && typeof g.models === 'object' ? g.models : {}).filter(([h, m]) => /^[\w-]{1,32}$/.test(h) && typeof m === 'string' && /^[a-zA-Z0-9][\w.:/#-]{0,127}$/.test(m))),
       subagents: Math.max(0, Math.min(8, Math.floor(Number(g.subagents ?? d.subagents)) || 0)),
     };
   }
@@ -113,12 +122,36 @@ export class Org {
 
   currentRoster() { return this.settings.mock && this.mockRoster ? this.mockRoster : this.roster(); }
 
+  /** Accounts that may play a role: the chosen accounts, else every account of the allowed harness families. */
+  eligible(r, accts = this.swarm.pool.list().filter((a) => a.enabled !== false)) {
+    if (r.accounts.length) return accts.filter((a) => r.accounts.includes(a.id));
+    return r.harnesses?.length ? accts.filter((a) => r.harnesses.includes(a.harness)) : accts;
+  }
+
+  /** Apply team changes the user asked for in chat: {role: {harnesses?, model?: {harness: id}, harness?}}. */
+  applyTeam(run, team) {
+    if (!team || typeof team !== 'object') return false;
+    const r = structuredClone(this.currentRoster());
+    let changed = false;
+    for (const [role, ch] of Object.entries(team)) {
+      const cur = r.roles[role]; if (!cur || !ch || typeof ch !== 'object') continue;
+      if (Array.isArray(ch.harnesses)) { cur.harnesses = ch.harnesses; cur.accounts = []; changed = true; }
+      if (typeof ch.harness === 'string') { cur.harness = ch.harness; changed = true; }
+      const models = ch.models ?? ch.model;
+      if (models && typeof models === 'object') { cur.models = { ...cur.models, ...models }; changed = true; }
+    }
+    if (!changed) return false;
+    const saved = this.saveRoster(r);
+    if (run?.org) run.org.roster = saved; // agents started from now on use it
+    return true;
+  }
+
   /** Who is on the team, for prompts: role -> accounts (harness). */
   teamText(roster) {
     const accts = this.swarm.pool.list().filter((a) => a.enabled !== false);
     return ROLE_IDS.map((id) => {
       const r = roster.roles[id];
-      const who = (r.accounts.length ? accts.filter((a) => r.accounts.includes(a.id)) : accts).map((a) => `${a.id} (${a.harness})`);
+      const who = this.eligible(r, accts).map((a) => `${a.id} (${a.harness}${r.models[a.harness] ? `, ${r.models[a.harness]}` : ''})`);
       return `- ${ROLES[id].label}: ${who.length ? who.join(', ') : 'none available'}`;
     }).join('\n');
   }
@@ -166,14 +199,17 @@ export class Org {
     let pref = r.harness || 'any';
     let strict = false;
     if (spec.avoidHarness) {
-      const alt = this.swarm.other(spec.avoidHarness, r.accounts.length ? r.accounts : null);
+      const alt = this.swarm.other(spec.avoidHarness, r.accounts.length || r.harnesses?.length ? this.eligible(r, this.swarm.pool.list()).map((a) => a.id) : null);
       // reviewers must come from another model family whenever one exists; it is the point of the review
       if (alt !== 'any') { pref = alt; strict = role === 'reviewer'; }
     }
     const sub = r.subagents > 0 ? `\nYou may use your harness's own sub-agents (for example Claude Code's Task tool) for up to ${r.subagents} parallel sub-tasks when that clearly speeds the work up; you stay responsible for the result.` : '';
     const base = { ...spec, role, pref, strict, prompt: `${spec.prompt}${sub}` };
-    let res = await this.swarm.agent(run, { ...base, allow: r.accounts.length ? r.accounts : null });
-    if (!res.ok && r.accounts.length && /no other signed-in account|not found|not in use|no accounts registered|no eligible/.test(res.error ?? '') && !run.abort.signal.aborted) {
+    const allowIds = r.accounts.length || r.harnesses?.length ? this.eligible(r, this.swarm.pool.list()).map((a) => a.id) : null;
+    base.models = r.models;
+    let res = allowIds?.length ? await this.swarm.agent(run, { ...base, allow: allowIds }) : { ok: false, error: 'no eligible account for this role' };
+    if (!allowIds) res = await this.swarm.agent(run, { ...base, allow: null });
+    if (!res.ok && allowIds && /no other signed-in account|not found|not in use|no accounts registered|no eligible/.test(res.error ?? '') && !run.abort.signal.aborted) {
       this.msg(run, { from: 'system', to: role, kind: 'note', text: `No ${ROLES[role].label.toLowerCase()} account from the roster was usable (${res.error}); using any signed-in account.` });
       res = await this.swarm.agent(run, { ...base, id: `${spec.id}~`, allow: null });
     }
@@ -181,12 +217,14 @@ export class Org {
   }
 
   // ---------- public API ----------
-  start({ goal, mode = 'research', independence = 'full' }) {
+  start({ goal, mode = 'research', independence = 'full', size = 'standard' }) {
     goal = String(goal ?? '').trim();
     if (!goal) throw new Error('Describe the goal first.');
     if (!this.swarm.pool.list().length) throw new Error('No accounts registered (try: account add claude).');
     const run = this.swarm.newRun(goal, 'org', null, mode);
     this.init(run, goal, independence === 'plan' ? 'plan' : 'full');
+    if (SIZES[size]) run.org.roster = { ...run.org.roster, limits: { ...run.org.roster.limits, ...SIZES[size] } };
+    run.org.size = SIZES[size] ? size : 'standard';
     this.emit({ kind: 'org.start', runId: run.id, goal, mode: run.mode, independence: run.org.independence, roster: run.org.roster });
     this.chat(run, 'user', goal);
     this.launch(run);
@@ -239,9 +277,10 @@ export class Org {
     const n = ++run.org.chats;
     const res = await this.call(run, 'director', {
       id: `chat${n || 1}`, title: 'Reply to you', parent: 'director',
-      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above (do not start new work yourself). Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false}\n\`\`\``,
+      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above (do not start new work yourself). Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
+    if (j?.team) this.applyTeam(run, j.team);
     this.chat(run, 'director', j?.reply ?? (res.ok ? res.text : `I could not answer just now (${res.error}). Your message was forwarded to the team.`));
     if (j?.stop === true) this.swarm.stop(run.id);
   }
@@ -351,11 +390,12 @@ export class Org {
       const id = `plan${O.cycle}${round > 1 ? `.${round}` : ''}`;
       const res = await this.call(run, 'director', {
         id, title: `Plan cycle ${O.cycle}`, parent: null,
-        prompt: `[[ROLE:org-plan]]\nYou are the director (the orchestrator) of an AI organisation working in this workspace. You own the user's goal: split it into workstreams, each run by a project lead with researchers, engineers and reviewers, and sign off at the end. Do not do the work yourself; inspect the workspace only enough to plan well.\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\nConversation with the user so far:\n${O.chat.slice(-12).map((c) => `${c.from}: ${clip(c.text, 1500)}`).join('\n')}\n\n${this.swarm.memory()}${last ? `This is cycle ${O.cycle}. The previous cycle's report:\n${clip(last, 6000)}\n\nDo not redo accepted work; close the gaps it names.\n\n` : ''}${revision ? `The user sent your previous plan back with this note; revise accordingly:\n${revision}\n\n` : ''}${modeRules(run.mode, 'plan')}Rules: 1 to ${limits.workstreams} workstreams with clear, non-overlapping boundaries (one is right for a small goal). Give each acceptance criteria a reviewer can check: a command and its expected output, a file that must exist, a number to beat, or a question answered with cited evidence. For open research include, across the workstreams, a literature line, an invention line (a new method, prototyped and measured) and a falsification line. For building include tests.\nFirst decide whether the latest user message needs the team at all. Greetings, small talk, and questions you can answer yourself by reading the workspace (what is this, where does it stand, what does X do, what should we do next) do NOT: answer them fully and directly in "reply" (as long as the answer needs, in plain prose, with no plan) and set "mode":"answer" with no workstreams. Only goals that need work done (changes, experiments, research with deliverables, reviews of code) get "mode":"work" and workstreams; when the request is ambiguous, answer and offer what the team could do.\nFor work, start with a short message to the user (what you will do and why, 2-5 sentences). Then ONE JSON block:\n\`\`\`json\n{"mode":"answer|work","reply":"message to the user","done":false,"workstreams":[{"title":"short","objective":"what it must establish or deliver","kind":"research|build|experiment|analysis","acceptance":["checkable criterion"],"brief":"what the lead needs to know"}]}\n\`\`\`\nSet "done": true with no workstreams only if the goal is already met.`,
+        prompt: `[[ROLE:org-plan]]\nYou are the director (the orchestrator) of an AI organisation working in this workspace. You own the user's goal: split it into workstreams, each run by a project lead with researchers, engineers and reviewers, and sign off at the end. Do not do the work yourself; inspect the workspace only enough to plan well.\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\nConversation with the user so far:\n${O.chat.slice(-12).map((c) => `${c.from}: ${clip(c.text, 1500)}`).join('\n')}\n\n${this.swarm.memory()}${last ? `This is cycle ${O.cycle}. The previous cycle's report:\n${clip(last, 6000)}\n\nDo not redo accepted work; close the gaps it names.\n\n` : ''}${revision ? `The user sent your previous plan back with this note; revise accordingly:\n${revision}\n\n` : ''}${modeRules(run.mode, 'plan')}Rules: 1 to ${limits.workstreams} workstreams with clear, non-overlapping boundaries (one is right for a small goal). Give each acceptance criteria a reviewer can check: a command and its expected output, a file that must exist, a number to beat, or a question answered with cited evidence. For open research include, across the workstreams, a literature line, an invention line (a new method, prototyped and measured) and a falsification line. For building include tests.\nFirst decide whether the latest user message needs the team at all. Greetings, small talk, and questions you can answer yourself by reading the workspace (what is this, where does it stand, what does X do, what should we do next) do NOT: answer them fully and directly in "reply" (as long as the answer needs, in plain prose, with no plan) and set "mode":"answer" with no workstreams. Only goals that need work done (changes, experiments, research with deliverables, reviews of code) get "mode":"work" and workstreams; when the request is ambiguous, answer and offer what the team could do.\nIf the user asks to change who plays which role or which model a harness runs (for example "use Codex as director", "reviewers on Claude opus"), set "team" to the change, e.g. {"director":{"harnesses":["codex"],"models":{"codex":"gpt-6.3-astra"}},"reviewer":{"models":{"claude":"opus"}}} (roles: director, lead, researcher, engineer, reviewer; harnesses: claude, codex, antigravity, opencode), confirm it in "reply", and use "mode":"answer" unless they also asked for work.\nFor work, start with a short message to the user (what you will do and why, 2-5 sentences). Then ONE JSON block:\n\`\`\`json\n{"mode":"answer|work","reply":"message to the user","team":null,"done":false,"workstreams":[{"title":"short","objective":"what it must establish or deliver","kind":"research|build|experiment|analysis","acceptance":["checkable criterion"],"brief":"what the lead needs to know"}]}\n\`\`\`\nSet "done": true with no workstreams only if the goal is already met.`,
       });
       if (run.abort.signal.aborted) return null;
       const j = res.ok ? extractJson(res.text) : null;
       if (!j) { this.chat(run, 'director', `I could not produce a plan: ${res.error ?? 'the reply had no plan in it'}.`, { error: true }); return null; }
+      if (j.team && this.applyTeam(run, j.team)) this.msg(run, { from: 'director', to: 'team', kind: 'note', text: `Team changed: ${JSON.stringify(j.team)}` });
       const plan = { reply: String(j.reply ?? res.text.replace(/```[\s\S]*```/g, '').trim()), done: j.done === true, answer: j.mode === 'answer', workstreams: (Array.isArray(j.workstreams) ? j.workstreams : []).slice(0, limits.workstreams) };
       if (plan.answer && !plan.workstreams.length) { this.chat(run, 'director', plan.reply); return plan; } // a conversational turn: no plan, no approval
       this.chat(run, 'director', plan.reply, { plan: plan.workstreams.map((w) => ({ title: w.title, objective: w.objective, kind: w.kind, acceptance: list(w.acceptance) })) });
