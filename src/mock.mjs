@@ -186,7 +186,7 @@ async function mockOrg(role, prompt, step) {
     const r = Math.random();
     const verdict = attempt === 1 ? (r < 0.5 ? 'accept' : r < 0.9 ? 'revise' : 'reject') : r < 0.8 ? 'accept' : 'revise';
     const met = verdict === 'accept';
-    return json({ verdict, score: met ? 7 + Math.floor(Math.random() * 3) : 3 + Math.floor(Math.random() * 3), criteria: [{ n: 1, met: true, note: 'sources open and match' }, { n: 2, met, note: met ? 'reproduced 30.4 ms vs 41.0 ms baseline' : 'no comparison on the same split' }], feedback: met ? 'Solid.' : verdict === 'revise' ? 'Compare against the baseline on the same split and seed, and give the exact command.' : 'This approach cannot meet the criterion; measure end-to-end instead of the micro-benchmark.' });
+    return json({ verdict, score: met ? 7 + Math.floor(Math.random() * 3) : 3 + Math.floor(Math.random() * 3), criteria: [{ n: 1, met: true, note: 'sources open and match', anchor: 'notes.md:12, https://arxiv.org/abs/2401.01234' }, { n: 2, met, note: met ? 'reproduced 30.4 ms vs 41.0 ms baseline' : 'no comparison on the same split', anchor: met ? '`python3 bench.py --seed 0` -> 30.4 ms' : '' }], feedback: met ? 'Solid.' : verdict === 'revise' ? 'Compare against the baseline on the same split and seed, and give the exact command.' : 'This approach cannot meet the criterion; measure end-to-end instead of the micro-benchmark.' });
   }
   if (role === 'org-lead-review') {
     await step('text', 'Reviewing the tickets against the workstream criteria.');

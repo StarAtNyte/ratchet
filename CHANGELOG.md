@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Organisation mode
+- Reviews fail closed (from Evidra): a criterion counts as met only with an anchor the reader can check (file:line, a command and its output, or a URL); an acceptance without one goes back for rework.
+- Failures are classified: limits, crashes, timeouts and kills say nothing about the ticket and are retried (twice) without using up an attempt.
+- Optimiser: a gain far beyond anything seen (more than 25%, or ten times the noise) is replicated with twice the usual confirmation runs before it can become champion.
 - One git worktree per ticket (in a git workspace; `worktrees: false` turns it off): each ticket works and is reviewed in its own copy of the workspace, taken from it as it is (uncommitted and untracked work included). Accepted changes are applied to the workspace, with a three-way merge when another ticket changed the same file in the meantime; rejected work is thrown away when the chat ends (accepting it by hand before then still merges it). A real conflict never leaves markers in the workspace: the worktree is kept and the chat says where. Tickets no longer wait on each other's file locks.
 - Edit files in the Files panel: Edit (or double-click the code) opens an editor; Ctrl/Cmd+S saves. Saves stay inside the workspace, never touch .git, skip binary and large files, and refuse if the file changed on disk since you opened it (an agent may have edited it).
 - Notebooks (.ipynb) show as cells: markdown rendered, code with its outputs (text, errors, images). Double-click a cell to edit its source; saving keeps the outputs.

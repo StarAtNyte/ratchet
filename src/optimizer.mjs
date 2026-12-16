@@ -101,7 +101,7 @@ export class Optimizer {
    * Evaluate a snapshot. `runs` full evaluations always; `contender(score)` true adds cfg.confirmRuns more,
    * so a lucky run cannot become champion. The score is the median; a run failing after one passed is flaky.
    */
-  async evaluate(o, id, snapDir, { runs = 1, contender = () => false, holdout = false } = {}) {
+  async evaluate(o, id, snapDir, { runs = 1, contender = () => false, tooGood = () => false, holdout = false } = {}) {
     const { cfg } = o;
     if (this.swarm.settings.mock) {
       await new Promise((r) => setTimeout(r, 200));
@@ -110,6 +110,7 @@ export class Optimizer {
       const draw = () => centre * (1 + (Math.random() - 0.5) * 0.01);
       const scores = Array.from({ length: runs }, draw);
       if (contender(median(scores))) for (let k = 0; k < cfg.confirmRuns; k++) scores.push(draw());
+      if (tooGood(median(scores))) for (let k = 0; k < 2 * cfg.confirmRuns; k++) scores.push(draw());
       const score = median(scores);
       return { ok: true, score, scores, holdout: holdout && contender(score) ? score * (1 + (Math.random() - 0.5) * 0.01) : undefined, output: `cases: ${scores.map((x) => x.toFixed(2)).join(' ')}` };
     }
@@ -140,6 +141,8 @@ export class Optimizer {
       };
       let flaky = await more(runs - 1);
       if (!flaky && contender(median(scores))) flaky = await more(cfg.confirmRuns);
+      // too good to be true: replicate harder before believing it (a big jump is more often a bug or a leak than a breakthrough)
+      if (!flaky && tooGood(median(scores))) flaky = await more(2 * cfg.confirmRuns);
       if (flaky) return { ok: false, score: NaN, error: flaky, scores };
       const score = median(scores);
       const res = { ok: true, score, scores, output: first.output };
@@ -246,7 +249,8 @@ export class Optimizer {
         const champ = () => archive.champion;
         // a contender is anything that looks better than the champion or ties it with less code: it earns confirmation runs
         const contender = (sc) => champ() && relGain(sc, champ().score, cfg.direction) > -o.margin / 2;
-        ev = dup ? { ok: false, score: NaN, error: `not novel: near-duplicate of ${dup[0]}`, novelty: false } : await this.evaluate(o, id, snap, { contender, holdout: true });
+        const tooGood = (sc) => champ() && relGain(sc, champ().score, cfg.direction) > Math.max(0.25, 10 * o.margin);
+        ev = dup ? { ok: false, score: NaN, error: `not novel: near-duplicate of ${dup[0]}`, novelty: false } : await this.evaluate(o, id, snap, { contender, tooGood, holdout: true });
         status = ev.novelty === false ? 'not-novel' : !ev.ok ? 'crash' : 'discard';
         if (ev.ok && champ()) {
           const ch = champ();

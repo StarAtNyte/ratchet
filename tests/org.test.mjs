@@ -24,7 +24,7 @@ const until = async (fn, ms = 60000) => { const end = Date.now() + ms; while (!f
 test('a review only accepts when every criterion is met', () => {
   assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }, { n: 2, met: false }] }, 2).verdict, 'revise');
   assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }] }, 2).verdict, 'revise', 'unscored criteria are not met');
-  assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true }, { n: 2, met: true }] }, 2).verdict, 'accept');
+  assert.equal(gateReview({ verdict: 'accept', criteria: [{ n: 1, met: true, anchor: 'a.py:3' }, { n: 2, met: true, anchor: 'https://x.org' }] }, 2).verdict, 'accept');
   assert.equal(gateReview(null, 1).verdict, 'revise');
   assert.equal(gateReview({ verdict: 'reject', criteria: [] }, 1).verdict, 'reject');
 });
@@ -255,4 +255,18 @@ test('with worktrees, each ticket works in its own copy and only accepted work r
   for (const t of ts.filter((x) => x.status !== 'accepted')) assert.ok(!existsSync(join(dir, 'work', `${t.id}.txt`)), `${t.id} was not merged`);
   assert.ok(ts.every((t) => !t.tree), 'every worktree is cleaned up');
   assert.equal(execFileSync('git', ['-C', dir, 'worktree', 'list'], { encoding: 'utf8' }).trim().split('\n').length, 1);
+});
+
+test('a review fails closed: a criterion marked met without an anchor is not an acceptance', async () => {
+  const { gateReview: g, INFRA_RE } = await import('../src/org.mjs');
+  const loose = g({ verdict: 'accept', score: 9, criteria: [{ n: 1, met: true, note: 'looks fine' }] }, 1);
+  assert.equal(loose.verdict, 'revise');
+  assert.match(loose.feedback, /without a checkable anchor/);
+  const anchored = g({ verdict: 'accept', score: 9, criteria: [{ n: 1, met: true, note: 'checked', anchor: 'src/kernel.py:42' }] }, 1);
+  assert.equal(anchored.verdict, 'accept');
+  assert.equal(g({ verdict: 'accept', criteria: [{ n: 1, met: true, anchor: 'ran `pytest -q` -> 12 passed' }] }, 1).verdict, 'accept');
+  // failures of the machinery, not of the idea
+  assert.ok(INFRA_RE.test('timed out after 30 min'));
+  assert.ok(INFRA_RE.test('429 Too Many Requests'));
+  assert.ok(!INFRA_RE.test('the tests fail: expected 3, got 4'));
 });

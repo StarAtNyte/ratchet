@@ -107,15 +107,27 @@ export function loadRoster() {
 }
 
 /** A reviewer verdict is only an accept if every criterion it scored was met. */
+/** Something a reader can go and check: a path or file:line, a command, a URL, or a quoted number. */
+export const ANCHOR_RE = /(https?:\/\/\S+|[\w./-]+\.[a-z]{1,6}(:\d+)?\b|`[^`]+`|\$ \S|\b(ran|running|pytest|npm|node|python3?|make|cargo|go test|bash|curl)\b|\d+(\.\d+)?\s*(%|ms|s|x|×)\b)/i;
+
+/** Failures that say nothing about the ticket: limits, crashes, timeouts, kills. They do not use up an attempt. */
+export const INFRA_RE = /\b(rate.?limit|429|quota|usage limit|timed out|timeout|stalled|connection|ECONN|ETIMEDOUT|EPIPE|socket|network|killed|SIGKILL|SIGTERM|exit (124|137|143)|overloaded|503|502|500 internal|no account|all accounts)\b/i;
+
 export function gateReview(v, nCriteria) {
   if (!v || !['accept', 'revise', 'reject'].includes(v.verdict)) return { verdict: 'revise', score: 0, criteria: [], feedback: 'The review could not be read; resubmit with clearer evidence.' };
-  const criteria = (Array.isArray(v.criteria) ? v.criteria : []).slice(0, 20).map((c, i) => ({ n: Number(c.n) || i + 1, met: c.met === true, note: clip(c.note, 400) }));
+  const criteria = (Array.isArray(v.criteria) ? v.criteria : []).slice(0, 20).map((c, i) => ({ n: Number(c.n) || i + 1, met: c.met === true, note: clip(c.note, 400), anchor: clip(c.anchor ?? '', 400) }));
   const score = Math.max(0, Math.min(10, Number(v.score) || 0));
   let verdict = v.verdict;
   let feedback = clip(v.feedback, 3000);
   if (verdict === 'accept' && (criteria.some((c) => !c.met) || (nCriteria && criteria.length < nCriteria))) {
     verdict = 'revise';
     feedback = `${feedback}\n(Downgraded to rework: not every acceptance criterion was confirmed met.)`.trim();
+  }
+  // fail closed: an acceptance has to say where each criterion was checked, or it is not an acceptance
+  const loose = criteria.filter((c) => c.met && !ANCHOR_RE.test(c.anchor || c.note || ''));
+  if (verdict === 'accept' && loose.length) {
+    verdict = 'revise';
+    feedback = `${feedback}\n(Downgraded to rework: criteria ${loose.map((c) => c.n).join(', ')} were marked met without a checkable anchor (file:line, a command and its output, or a URL).)`.trim();
   }
   return { verdict, score, criteria, feedback };
 }
@@ -738,6 +750,13 @@ export class Org {
       };
       t.attempts.push(attempt);
       if (TERMINAL.has(t.status)) { this.setTicket(run, t); return; } // you accepted or rejected it while it ran
+      if (!work.ok && INFRA_RE.test(work.error ?? '') && (t.infra ?? 0) < 2) {
+        // the run broke, not the idea: try again without using up an attempt
+        t.attempts.pop(); t.infra = (t.infra ?? 0) + 1;
+        this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Infrastructure failure (${clip(work.error, 200)}); retrying without counting it as an attempt.` });
+        this.setTicket(run, t);
+        continue;
+      }
       if (!work.ok) { this.setTicket(run, t, { status: 'failed', note: work.error }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Failed: ${work.error}` }); return; }
       if (j?.status === 'blocked') { this.setTicket(run, t, { status: 'blocked', note: clip(j.blocker, 600) }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Blocked: ${j.blocker ?? ''}` }); return; }
       this.msg(run, { from: wid, to: 'review', kind: 'submission', ticket: t.id, text: attempt.summary });
@@ -748,7 +767,7 @@ export class Org {
       const rv = await this.call(run, 'reviewer', {
         id: rid, title: `Review ${t.id}${n > 1 ? ` (attempt ${n})` : ''}`, parent: wid, avoidHarness: attempt.harness,
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
-        prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, from a different model family than the author. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxAttempts}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked"}],"feedback":"specific instructions for the author"}\n\`\`\``,
+        prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, from a different model family than the author. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources. A criterion counts as met only with an anchor: the file and line, the command you ran with its output, or the URL where you confirmed it yourself.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxAttempts}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked","anchor":"where you saw it: file:line, the command you ran and its decisive output, or a URL"}],"feedback":"specific instructions for the author"}\n\`\`\``,
       });
       if (signal.aborted) return;
       const rrec = run.agents.get(rid) ?? run.agents.get(`${rid}~`) ?? {};
