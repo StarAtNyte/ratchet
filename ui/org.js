@@ -400,7 +400,7 @@ function swarmKids(r, k) {
 }
 function leaf(a, label) {
   const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
-  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n">${dur(Date.now() - a.t)}</span>${last ? `<span class="now">${esc(String(last).split('\n')[0].slice(0, 120))}</span>` : ''}`);
+  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n" data-since="${a.status === 'running' ? a.t : ''}">${dur((a.t1 ?? Date.now()) - a.t)}</span>${last ? `<span class="now">${esc(String(last).split('\n')[0].slice(0, 120))}</span>` : ''}`);
   b.title = `${a.id} · ${a.title ?? ''} (click for its live log)`;
   b.classList.add('click'); b.onclick = (ev) => { ev.stopPropagation(); openAgent(a.id); };
   return b;
@@ -424,7 +424,11 @@ function renderRunbar() {
   const ts = [...r.tickets.values()];
   const c = (st) => ts.filter((t) => st.includes(t.status)).length;
   const reworks = ts.reduce((n, t) => n + Math.max(0, (t.attempts?.length ?? 0) - 1), 0);
-  $('#progress').innerHTML = ts.length ? `<span class="bar"><i style="width:${Math.round((100 * c(['accepted'])) / ts.length)}%"></i></span><span><b>${c(['accepted'])}/${ts.length}</b> accepted</span>${live ? `<span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>` : c(['working', 'rework', 'review', 'paused']) ? `<span><b>${c(['working', 'rework', 'review', 'paused'])}</b> paused</span>` : ''}${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
+  const seg = (sts, cls) => { const n = c(sts); return n ? `<i class="${cls}" style="flex:${n}" title="${n} ${cls}"></i>` : ''; };
+  const segs = live
+    ? `${seg(['accepted'], 'accepted')}${seg(['review'], 'review')}${seg(['working'], 'working')}${seg(['rework'], 'rework')}${seg(['rejected', 'failed', 'blocked', 'dropped'], 'rejected')}${seg(['queued', 'waiting', 'paused'], 'queued')}`
+    : `${seg(['accepted'], 'accepted')}${seg(['rejected', 'failed', 'blocked', 'dropped'], 'rejected')}${seg(['queued', 'waiting', 'paused', 'working', 'rework', 'review'], 'queued')}`;
+  $('#progress').innerHTML = ts.length ? `<span class="bar seg" title="accepted · in review · working · sent back · rejected · to do">${segs}</span>${live && c(['review']) ? `<span><b>${c(['review'])}</b> in review</span>` : ''}<span><b>${c(['accepted'])}/${ts.length}</b> accepted</span>${live ? `<span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>` : c(['working', 'rework', 'review', 'paused']) ? `<span><b>${c(['working', 'rework', 'review', 'paused'])}</b> paused</span>` : ''}${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
   $('#stopBtn').hidden = !live;
   $('#resumeBtn').hidden = !(['interrupted', 'stopped'].includes(r.status) && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)));
 }
@@ -518,6 +522,8 @@ function stepsBlock(r, msgs, gkey) {
   d.append(list);
   return d;
 }
+/** When an agent last did something you can see: a command, a message, a log line. */
+const lastAt = (a) => a.logs.at(-1)?.t ?? a.t;
 function liveBlock(r) {
   const running = [...r.agents.values()].filter((a) => a.status === 'running');
   const box = h('div', 'livebox');
@@ -525,7 +531,7 @@ function liveBlock(r) {
   for (const a of running.slice(0, 8)) {
     const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
     const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
-    const row = h('button', 'lrow', `<span class="w"><b>${esc(ROLE_LABEL[a.role] ?? a.role)}</b>${t ? ` on ${esc(t.title)}` : a.title ? ` · ${esc(a.title)}` : ''}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm">${dur(Date.now() - a.t)}</span><span class="now">${pill(last ?? 'starting…')}</span>`);
+    const row = h('button', 'lrow', `<span class="w"><b>${esc(ROLE_LABEL[a.role] ?? a.role)}</b>${t ? ` on ${esc(t.title)}` : a.title ? ` · ${esc(a.title)}` : ''}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm"><i class="act" data-act="${lastAt(a)}"></i><span data-since="${a.t}">${dur(Date.now() - a.t)}</span></span><span class="now">${pill(last ?? 'starting…')}</span>`);
     row.type = 'button'; row.title = 'Open its live log'; row.onclick = () => openAgent(a.id);
     box.append(row);
   }
@@ -605,8 +611,9 @@ function renderComposer() {
   $('#estimate').hidden = !fresh;
   if (fresh) loadEstimate();
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
-  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
-  $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
+  const canResume = !fresh && r.status !== 'running' && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status));
+  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : canResume ? 'Continue: the unfinished tickets pick up again, with your message…' : 'Follow up: starts another cycle with this direction…';
+  $('#composerHint').textContent = fresh || r.status === 'running' ? '' : canResume ? 'Sending resumes the unfinished tickets' : 'Sending starts another cycle';
   sendMode();
 }
 
@@ -1663,3 +1670,14 @@ const placer = new ResizeObserver(placeSwitcher);
 for (const el of ['#center', '.tl', '.tr', '.tc', ...$('.tr').children]) placer.observe(el instanceof Element ? el : $(el));
 
 $('#input').addEventListener('input', () => sendMode());
+
+// times and activity dots move every second, without redrawing the page
+setInterval(() => {
+  const now = Date.now();
+  for (const el of document.querySelectorAll('[data-since]')) { const t = Number(el.dataset.since); if (t) el.textContent = dur(now - t); }
+  for (const el of document.querySelectorAll('.act[data-act]')) {
+    const q = now - Number(el.dataset.act);
+    el.className = `act ${q < 60000 ? 'on' : q < 300000 ? 'idle' : 'quiet'}`;
+    el.title = q < 60000 ? 'active in the last minute' : `last activity ${dur(q)} ago${q >= 300000 ? ' (it may be waiting on a long command, or stuck: open it to see, Hand over if stuck)' : ''}`;
+  }
+}, 1000);

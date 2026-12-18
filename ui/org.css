@@ -820,3 +820,22 @@ textarea.nbedit { min-height: 80px; margin: 0; }
   .runbar .progress > span:nth-child(n+4) { display: none; }
 }
 @container (max-width: 560px) { .runbar .progress > .bar { display: none; } }
+
+/* progress that moves: a segmented bar, ticking times and activity dots */
+.runbar .bar.seg { display: flex; width: 120px; gap: 1px; background: var(--press); }
+.runbar .bar.seg i { display: block; height: 100%; border-radius: 0; min-width: 3px; transition: flex 400ms var(--ease); }
+.runbar .bar.seg i:first-child { border-radius: 4px 0 0 4px; } .runbar .bar.seg i:last-child { border-radius: 0 4px 4px 0; } .runbar .bar.seg i:only-child { border-radius: 4px; }
+.bar.seg .accepted { background: var(--ok); }
+.bar.seg .review { background: #7aa2e0; }
+.bar.seg .working { background: repeating-linear-gradient(-45deg, #c9b27a 0 4px, #a8935f 4px 8px); background-size: 11.3px 11.3px; animation: segmove 0.8s linear infinite; }
+.bar.seg .rework { background: #d39a5c; }
+.bar.seg .rejected { background: #e5848a; }
+.bar.seg .queued { background: var(--line-2); }
+@keyframes segmove { to { background-position: 11.3px 0; } }
+@media (prefers-reduced-motion: reduce) { .bar.seg .working { animation: none; } }
+.lrow .tm { display: inline-flex; align-items: center; gap: 6px; }
+.act { width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); flex: none; }
+.act.on { background: var(--ok); box-shadow: 0 0 0 0 var(--ok); animation: actpulse 1.6s ease-out infinite; }
+.act.idle { background: var(--text-3); }
+.act.quiet { background: #d39a5c; }
+@keyframes actpulse { 0% { box-shadow: 0 0 0 0 rgba(120, 200, 140, 0.5); } 100% { box-shadow: 0 0 0 5px rgba(120, 200, 140, 0); } }

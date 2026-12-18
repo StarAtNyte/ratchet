@@ -284,3 +284,38 @@ test('stopping a chat pauses its in-flight tickets, and Resume carries on from t
   assert.equal(run.status, 'done');
   assert.ok([...run.org.tickets.values()].every((t) => t.status !== 'paused'));
 });
+
+test('writing to a stopped chat with unfinished tickets resumes them instead of planning again', async () => {
+  const { org, events } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)), 90000);
+  org.swarm.stop(run.id);
+  await until(() => run.status === 'stopped' && ![...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)));
+  const plans = () => events.filter((e) => e.kind === 'agent.start' && e.runId === run.id && /^plan/.test(e.id)).length;
+  const before = plans();
+  assert.deepEqual(org.say(run.id, 'continue'), { resumed: true });
+  await until(() => run.status !== 'running', 90000);
+  assert.equal(plans(), before, 'no new plan');
+  assert.equal(run.org.cycle, 1);
+});
+
+test('a message while the team works gets the director\'s reply even when every slot is busy', async () => {
+  const { org, swarm } = setup();
+  swarm.settings.slots = 1;
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.agents.values()].filter((a) => a.status !== 'done').length >= 2 || [...run.org.tickets.values()].some((t) => t.status === 'working'), 90000);
+  const n = run.org.chat.length;
+  org.say(run.id, 'how is it going?');
+  await until(() => run.org.chat.slice(n).some((c) => c.from === 'director'), 30000);
+  swarm.stop(run.id);
+});
+
+test('Ratchet shutting down leaves running chats interrupted, not stopped', async () => {
+  const { org, swarm } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => run.org.tickets.size > 0, 90000);
+  swarm.shuttingDown = true;
+  swarm.end(run, 'stopped');
+  run.abort.abort();
+  assert.equal(run.status, 'interrupted');
+});

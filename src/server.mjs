@@ -535,6 +535,10 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   if (restored) say(`loaded ${restored} earlier run(s) from this workspace; interrupted ones can be resumed`, 'dim');
   say('type run <task> to start research, or help for commands', 'dim');
   const shutdown = () => {
+    swarm.shuttingDown = true;
+    // mark running chats interrupted now (the process exits before their agents finish ending), then stop the agents
+    for (const r of swarm.runs.values()) if (r.status === 'running') swarm.end(r, 'stopped');
+    for (const r of swarm.runs.values()) { try { r.abort?.abort(); } catch { /* gone */ } }
     swarm.stop('all'); server.close();
     for (const sh of shells.values()) { try { sh.p.kill('SIGTERM'); } catch { /* gone */ } }
     for (const f of ['url', 'pid']) { try { if (f === 'url' && !readFileSync(join(HOME, 'url'), 'utf8').includes(token)) continue; rmSync(join(HOME, f), { force: true }); } catch { /* gone */ } }

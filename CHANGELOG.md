@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Organisation mode
+- Ratchet shutting down (ratchet stop, a restart, Ctrl+C) leaves running chats interrupted, not stopped, so the next start resumes them; before, a restart within seconds of another marked them stopped and they never came back.
+- Writing to a stopped chat that has unfinished tickets resumes them (your message goes to the team) instead of planning a whole new cycle on top; the chat box says which it will do. Unfinished tickets of an earlier cycle are marked superseded when a new cycle starts, so they no longer count as in flight.
+- Your messages to a busy team are answered promptly: the director's reply may use one slot over the cap instead of queueing behind the team's work.
+- Progress that moves: the chat's bar is split into accepted, in review, working (animated), sent back, rejected and to do; agents' times tick every second; each working agent shows a dot for when it last did something (green: in the last minute; amber: quiet for 5 minutes or more, open it and Hand over if stuck).
 - Agent panel: click a working agent (in the chat's live strip or under a ticket in the sidebar) to follow it on the right: account, model and effort, time, commands, tokens and cost, hand-overs, and its whole log with times, filtered by commands, messages or problems, following the end as it grows. **Hand over** stops a stuck agent and gives its work, with what it did so far, to another account. Copy log copies all of it.
 - Stopping a chat pauses its unfinished tickets and workstreams (shown with a pause mark, counted as paused) instead of leaving them spinning; **Resume** shows for stopped chats too and carries on from there.
 - While a chat runs, the send button is a spinning stop button (it turns back into send as soon as you type).

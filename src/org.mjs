@@ -330,7 +330,7 @@ export class Org {
     if (!text) throw new Error('Empty message.');
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
-    if (run.status === 'interrupted' && this.resumable(run)) {
+    if (['interrupted', 'stopped'].includes(run.status) && this.resumable(run)) {
       this.chat(run, 'user', text);
       run.followups.push(text);
       this.resume(run);
@@ -343,6 +343,7 @@ export class Org {
       run.org.roster = this.currentRoster();
       run.org.goal = `${run.org.goal}\n\nFollow-up from the user: ${text}`;
       run.org.extraCycle = true;
+      this.supersede(run, run.org.cycle + 1);
       // a chat that stopped on its budget continues with the same budget again on top of what it spent
       if (run.costBudget && (run.usage?.cost ?? 0) >= run.costBudget) run.costBudget = +((run.usage?.cost ?? 0) + (run.costBudget0 ?? run.costBudget)).toFixed(2);
       this.emit({ kind: 'org.reopen', runId: run.id });
@@ -355,6 +356,14 @@ export class Org {
     this.emit({ kind: 'run.instruction', runId: run.id, text });
     this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
     return { replied: true };
+  }
+
+  /** Unfinished tickets of cycles before `upTo` (default: the current one) will not be worked on again: drop them. */
+  supersede(run, upTo = run.org.cycle) {
+    const O = run.org;
+    const old = new Set(O.streams.filter((s) => s.cycle < upTo).map((s) => s.id));
+    for (const t of O.tickets.values()) if (old.has(t.stream) && !TERMINAL.has(t.status)) this.setTicket(run, t, { status: 'dropped', note: `superseded by cycle ${upTo}` });
+    for (const s of O.streams) if (old.has(s.id) && !['complete', 'partial', 'failed'].includes(s.status)) this.setStream(run, s, { status: 'partial' });
   }
 
   /** Unfinished workstreams in the current cycle: a restart can pick them up where they stopped. */
@@ -374,6 +383,7 @@ export class Org {
     run.status = 'running';
     run.org.roster = this.currentRoster();
     run.org.resume = true;
+    this.supersede(run);
     this.emit({ kind: 'org.reopen', runId: run.id, resumed: true });
     this.chat(run, 'director', 'Picking up where we stopped: accepted work stays, unfinished tickets continue.', { note: true });
     this.launch(run);
@@ -383,7 +393,7 @@ export class Org {
   async reply(run, text) {
     const n = ++run.org.chats;
     const res = await this.call(run, 'director', {
-      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director',
+      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
       prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above (do not start new work yourself). Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;

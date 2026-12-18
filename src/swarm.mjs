@@ -82,7 +82,8 @@ export class Swarm {
         await sleep(Math.min(Math.max(wake - Date.now(), 1000), 15_000), signal);
         continue;
       }
-      const free = usable.filter((a) => this.pool.free(a, this.settings.slots));
+      // your messages do not queue behind the team's work: the director's reply may use one slot over the cap
+      const free = usable.filter((a) => this.pool.free(a, this.settings.slots + (opts.priority ? 1 : 0)));
       const preferred = pref && pref !== 'any' ? free.filter((a) => a.harness === pref) : free;
       let pool = preferred.length ? preferred : strict && pref && pref !== 'any' ? [] : free;
       // spread quota: when every preferred account is already busy and another provider has an idle account, use it
@@ -150,7 +151,7 @@ export class Swarm {
       let acct;
       try {
         acct = await this.acquire(avoid ? this.other(avoid, spec.allow) : spec.pref, run.abort.signal, (m) => log('sys', m), spec.pin ?? null, tried, spec.role === 'verify' || spec.strict === true, spec.allow ?? null,
-          { spill: spec.spill === true, avoid: spec.avoidHarness ?? null, onSpill: (from, to) => spec.onSpill?.(from, to) });
+          { spill: spec.spill === true, priority: spec.priority === true, avoid: spec.avoidHarness ?? null, onSpill: (from, to) => spec.onSpill?.(from, to) });
       }
       catch (e) { return this.finish(run, rec, { ok: false, text: '', error: e.message }); }
       rec.harness = acct.harness; rec.account = acct.id;
@@ -467,6 +468,8 @@ export class Swarm {
 
   end(run, status, note) {
     if (run.status !== 'running') return;
+    // Ratchet itself going down is not you stopping the chat: it stays interrupted, and the next start resumes it
+    if (this.shuttingDown && status === 'stopped') { status = 'interrupted'; note = 'Ratchet stopped mid-run; it resumes when Ratchet starts again'; }
     run.status = status;
     this.emit({ kind: 'run.end', runId: run.id, status, note: note ?? null });
   }
