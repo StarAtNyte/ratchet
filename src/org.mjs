@@ -319,7 +319,7 @@ export class Org {
     this.drive(run).catch((e) => {
       this.chat(run, 'director', `The run stopped on an error: ${e.message}`, { error: true });
       this.swarm.end(run, 'failed', e.message);
-    }).finally(() => this.sweep(run));
+    }).finally(() => { this.pause(run); this.sweep(run); });
   }
 
   /** A user message. While running: forwarded to every later agent and answered by the director. After: starts another cycle. */
@@ -702,6 +702,13 @@ export class Org {
       this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} was accepted but its changes conflict with what is in the workspace now, so they were not applied. The worktree is kept at ${tree.path}.\n${clip(m.conflict ?? '', 400)}` });
       this.chat(run, 'director', `${t.id} was accepted but could not be merged cleanly; its worktree is kept at ${tree.path} for you to look at.`, { note: true });
     }
+  }
+
+  /** A chat that stopped leaves nothing marked as in progress: unfinished tickets and workstreams are paused. */
+  pause(run) {
+    const O = run.org; if (!O || run.status === 'running') return;
+    for (const t of O.tickets.values()) if (['working', 'rework', 'review'].includes(t.status)) this.setTicket(run, t, { status: 'paused' });
+    for (const s of O.streams) if (['planning', 'active', 'review'].includes(s.status)) this.setStream(run, s, { status: 'paused' });
   }
 
   /** When a chat ends: throw away the worktrees of tickets that were not accepted (conflicted accepted ones stay). */

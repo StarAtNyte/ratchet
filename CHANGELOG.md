@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Organisation mode
+- Agent panel: click a working agent (in the chat's live strip or under a ticket in the sidebar) to follow it on the right: account, model and effort, time, commands, tokens and cost, hand-overs, and its whole log with times, filtered by commands, messages or problems, following the end as it grows. **Hand over** stops a stuck agent and gives its work, with what it did so far, to another account. Copy log copies all of it.
+- Stopping a chat pauses its unfinished tickets and workstreams (shown with a pause mark, counted as paused) instead of leaving them spinning; **Resume** shows for stopped chats too and carries on from there.
+- While a chat runs, the send button is a spinning stop button (it turns back into send as soon as you type).
+- One "rejected the model" note per account per chat, instead of one per model tried.
+- The workspace switcher moves aside when it would run into the top bar's counters; a narrow chat column keeps only the key counts in its bar.
 - Stop halts everything: every process an agent started (shell commands, test runs, builds, servers, even detached ones) carries a tag, and stopping, a timeout or the stall watchdog kills all of them, not just the CLI on top. `/stop all` stops every chat.
 - Detection on its own finds only the plain CLIs (claude, codex, agy, opencode). Extra profiles come from `~/.ratchet/detect.json`: a list of accounts that replaces the default, or `{"all": true}` for every profile on the machine.
 - Reviews fail closed (from Evidra): a criterion counts as met only with an anchor the reader can check (file:line, a command and its output, or a URL); an acceptance without one goes back for rework.

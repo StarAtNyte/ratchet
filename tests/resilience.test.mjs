@@ -9,6 +9,7 @@ const { AccountPool } = await import('../src/accounts.mjs');
 const { Swarm } = await import('../src/swarm.mjs');
 const { effortFor } = await import('../src/org.mjs');
 
+const until = async (fn, ms = 20000) => { const end = Date.now() + ms; while (!fn()) { if (Date.now() > end) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 25)); } };
 function setup(extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ratchet-res-'));
   const events = [];
@@ -61,4 +62,16 @@ test('effort starts from difficulty and climbs one level per rework', () => {
   assert.equal(effortFor('medium', 2), 'high');
   assert.equal(effortFor('high', 3), 'xhigh');
   assert.equal(effortFor('low', 1, 'high'), 'high', 'a role setting is the starting point');
+});
+
+test('hand over from the page: a running agent stops and another account continues with its work', async () => {
+  const { swarm, run, events } = setup({ stallMin: 60 });
+  const p = swarm.agent(run, { id: 'H1', role: 'researcher', title: 'h', prompt: '[[MOCK:stall]] hand over test' });
+  await until(() => run.agents.get('H1')?.kick);
+  const first = run.agents.get('H1').account;
+  swarm.kick(run.id, 'H1');
+  const res = await p;
+  assert.ok(res.ok);
+  assert.match(res.text, /continued from the handover/);
+  assert.ok(events.some((e) => e.kind === 'agent.handover' && e.agentId === 'H1' && e.from === first));
 });

@@ -57,7 +57,10 @@ function onEvent(e) {
     case 'run.report': run(e.runId).report = e.markdown; break;
     case 'agent.start': { const r = run(e.runId); r.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent, account: e.account, harness: e.harness, status: e.restored ? 'done' : 'running', logs: [], tools: 0, t: e.t ?? Date.now() }); break; }
     case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) Object.assign(a, { account: e.account, harness: e.harness }); break; }
-    case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text }); if (a.logs.length > 120) a.logs.splice(0, a.logs.length - 120); } break; }
+    case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text, t: e.t }); if (a.logs.length > 600) a.logs.splice(0, a.logs.length - 600); } break; }
+    case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.account = e.account; a.harness = e.harness; a.model = e.model ?? null; a.effort = e.effort ?? null; a.attempt = e.attempt; (a.accounts ??= []).includes(e.account) || a.accounts.push(e.account); } break; }
+    case 'agent.usage': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.tokens = (a.tokens ?? 0) + (e.tokens ?? 0); a.cost = (a.cost ?? 0) + (e.cost ?? 0); } break; }
+    case 'agent.handover': { const a = run(e.runId).agents.get(e.agentId); if (a) a.handovers = (a.handovers ?? 0) + 1; break; }
     case 'agent.end': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.status = e.ok ? 'done' : 'failed'; a.error = e.error; a.t1 = e.t ?? Date.now(); } break; }
     case 'agent.usage': { const r = run(e.runId); r.usage = { tokens: e.runTokens, cost: e.runCost }; break; }
     case 'account': S.accounts.set(e.account.id, e.account); if (S.dialog?.kind === 'harness') S.dialog.render(); if (S.pop?.el.classList.contains('usagepop')) S.pop.render(); break;
@@ -298,7 +301,7 @@ function select(id) {
   schedule();
 }
 
-const STATUS_ORDER = { working: 0, rework: 1, review: 2, waiting: 3, queued: 4, accepted: 5, blocked: 6, rejected: 7, failed: 8, dropped: 9 };
+const STATUS_ORDER = { working: 0, rework: 1, review: 2, paused: 3, waiting: 3, queued: 4, accepted: 5, blocked: 6, rejected: 7, failed: 8, dropped: 9 };
 const isOpen = (key, dflt) => (S.tree.has(key) ? S.tree.get(key) : dflt);
 function treeNode(key, open, headHtml, onHead, kids, cls = '') {
   const wrap = h('div', `node${open ? '' : ' shut'} ${cls}`);
@@ -382,13 +385,13 @@ function swarmKids(r, k) {
   const ts = [...r.tickets.values()];
   for (const s of r.streams.values()) {
     const sts = ts.filter((t) => t.stream === s.id).sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9) || a.id.localeCompare(b.id, undefined, { numeric: true }));
-    const active = sts.some((t) => ['working', 'review', 'rework'].includes(t.status)) || s.status === 'planning';
+    const active = r.status === 'running' && (sts.some((t) => ['working', 'review', 'rework'].includes(t.status)) || s.status === 'planning');
     const key = `s:${r.id}:${s.id}`;
-    k.append(treeNode(key, isOpen(key, active), `${glyph(s.status === 'complete' ? 'accepted' : s.status === 'planning' || s.status === 'active' ? 'working' : s.status)}<span class="t">${esc(s.title)}</span><span class="n">${sts.length ? `${sts.filter((t) => t.status === 'accepted').length}/${sts.length}` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openPanel('board', () => { S.streamFocus = s.id; }); }, (kk) => {
+    k.append(treeNode(key, isOpen(key, active), `${glyph(shown(r, s.status === 'complete' ? 'accepted' : s.status === 'planning' || s.status === 'active' ? 'working' : s.status))}<span class="t">${esc(s.title)}</span><span class="n">${sts.length ? `${sts.filter((t) => t.status === 'accepted').length}/${sts.length}` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openPanel('board', () => { S.streamFocus = s.id; }); }, (kk) => {
       for (const t of sts) {
         const ag = agents.filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running');
         const tk = `t:${r.id}:${t.id}`;
-        kk.append(treeNode(tk, isOpen(tk, ag.length > 0), `${glyph(t.status)}<span class="t${S.ticket === t.id ? ' sel' : ''}">${esc(t.title)}</span><span class="n">${t.attempts?.length > 1 ? `×${t.attempts.length} ` : ''}${t.score != null ? `${t.score}/10` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openTicket(t.id); }, ag.length ? (k3) => { for (const a of ag) k3.append(leaf(a)); } : null));
+        kk.append(treeNode(tk, isOpen(tk, ag.length > 0), `${glyph(shown(r, t.status))}<span class="t${S.ticket === t.id ? ' sel' : ''}">${esc(t.title)}</span><span class="n">${t.attempts?.length > 1 ? `×${t.attempts.length} ` : ''}${t.score != null ? `${t.score}/10` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openTicket(t.id); }, ag.length ? (k3) => { for (const a of ag) k3.append(leaf(a)); } : null));
       }
       for (const a of agents.filter((x) => (x.id === `lead.${s.id}` || x.id.startsWith(`lead.${s.id}.`)) && x.status === 'running')) kk.append(leaf(a, a.id.includes('review') ? 'Lead reviewing' : 'Lead writing tickets'));
       if (!sts.length && s.status !== 'planning') kk.append(h('div', 'empty', 'No tickets'));
@@ -398,12 +401,14 @@ function swarmKids(r, k) {
 function leaf(a, label) {
   const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
   const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n">${dur(Date.now() - a.t)}</span>${last ? `<span class="now">${esc(String(last).split('\n')[0].slice(0, 120))}</span>` : ''}`);
-  b.title = `${a.id} · ${a.title ?? ''}`;
+  b.title = `${a.id} · ${a.title ?? ''} (click for its live log)`;
+  b.classList.add('click'); b.onclick = (ev) => { ev.stopPropagation(); openAgent(a.id); };
   return b;
 }
 function openPanel(tab, before) { before?.(); S.tab = tab; S.panel = true; if (tab === 'team' && !S.roster) loadRoster(); schedule(); }
 function closePanel() { S.panel = false; schedule(); }
 function openTicket(id) { S.ticket = id; openPanel('ticket'); }
+function openAgent(id) { S.agent = id; S.agentFollow = true; openPanel('agent'); }
 
 function renderRunbar() {
   const r = cur(); const bar = $('#runbar');
@@ -419,9 +424,9 @@ function renderRunbar() {
   const ts = [...r.tickets.values()];
   const c = (st) => ts.filter((t) => st.includes(t.status)).length;
   const reworks = ts.reduce((n, t) => n + Math.max(0, (t.attempts?.length ?? 0) - 1), 0);
-  $('#progress').innerHTML = ts.length ? `<span class="bar"><i style="width:${Math.round((100 * c(['accepted'])) / ts.length)}%"></i></span><span><b>${c(['accepted'])}/${ts.length}</b> accepted</span><span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
+  $('#progress').innerHTML = ts.length ? `<span class="bar"><i style="width:${Math.round((100 * c(['accepted'])) / ts.length)}%"></i></span><span><b>${c(['accepted'])}/${ts.length}</b> accepted</span>${live ? `<span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>` : c(['working', 'rework', 'review', 'paused']) ? `<span><b>${c(['working', 'rework', 'review', 'paused'])}</b> paused</span>` : ''}${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
   $('#stopBtn').hidden = !live;
-  $('#resumeBtn').hidden = r.status !== 'interrupted';
+  $('#resumeBtn').hidden = !(['interrupted', 'stopped'].includes(r.status) && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)));
 }
 
 // ---------- the chat ----------
@@ -446,11 +451,16 @@ function stepsOf(r, msgs) {
 const GLYPH = {
   ok: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 8.3l2.3 2.2 4.7-5"/></svg>',
   x: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/></svg>',
+  pause: '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="4.5" y="4" width="2.2" height="8" rx="0.6"/><rect x="9.3" y="4" width="2.2" height="8" rx="0.6"/></svg>',
   back: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"/><path d="M3.5 7.5H9a3 3 0 010 6H8"/></svg>',
   term: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5l3 3-3 3M8 11h5"/></svg>',
 };
-/** A checklist mark: done, in progress, sent back, failed, waiting. */
+/** What a ticket or workstream is doing, as far as you can see: nothing is in flight in a chat that is not running. */
+const IN_FLIGHT = ['working', 'rework', 'review', 'active', 'planning', 'running'];
+const shown = (r, status) => (r && r.status !== 'running' && IN_FLIGHT.includes(status) ? 'paused' : status);
+/** A checklist mark: done, in progress, sent back, failed, paused, waiting. */
 function glyph(status) {
+  if (status === 'paused') return `<span class="gl paused" title="Paused: the chat is not running">${GLYPH.pause}</span>`;
   if (['accepted', 'done', 'complete'].includes(status)) return `<span class="gl ok">${GLYPH.ok}</span>`;
   if (['rejected', 'failed', 'blocked', 'dropped'].includes(status)) return `<span class="gl bad">${GLYPH.x}</span>`;
   if (status === 'rework') return `<span class="gl warn">${GLYPH.back}</span>`;
@@ -516,7 +526,7 @@ function liveBlock(r) {
     const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
     const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
     const row = h('button', 'lrow', `<span class="w"><b>${esc(ROLE_LABEL[a.role] ?? a.role)}</b>${t ? ` on ${esc(t.title)}` : a.title ? ` · ${esc(a.title)}` : ''}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm">${dur(Date.now() - a.t)}</span><span class="now">${pill(last ?? 'starting…')}</span>`);
-    row.type = 'button'; if (t) row.onclick = () => openTicket(t.id);
+    row.type = 'button'; row.title = 'Open its live log'; row.onclick = () => openAgent(a.id);
     box.append(row);
   }
   if (running.length > 8) box.append(h('div', 'note', `and ${running.length - 8} more`));
@@ -597,6 +607,7 @@ function renderComposer() {
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : 'Follow up: starts another cycle with this direction…';
   $('#composerHint').textContent = fresh ? '' : r.status === 'running' ? '' : 'Sending starts another cycle';
+  sendMode();
 }
 
 function fillModes() {
@@ -737,7 +748,8 @@ function renderTabs() {
   const r = cur();
   for (const b of document.querySelectorAll('#tabs button')) {
     b.setAttribute('aria-selected', String(b.dataset.tab === S.tab));
-    if (b.dataset.tab === 'board' && r) { const n = [...r.tickets.values()].filter((t) => ['working', 'rework', 'review'].includes(t.status)).length; b.innerHTML = `Board${n ? `<span class="badge">${n}</span>` : ''}`; }
+    if (b.dataset.tab === 'board' && r) { const n = r.status !== 'running' ? 0 : [...r.tickets.values()].filter((t) => ['working', 'rework', 'review'].includes(t.status)).length; b.innerHTML = `Board${n ? `<span class="badge">${n}</span>` : ''}`; }
+    if (b.dataset.tab === 'agent') b.hidden = !S.agent && S.tab !== 'agent';
     if (b.dataset.tab === 'files') b.innerHTML = `Files${S.ftabs.length ? `<span class="badge">${S.ftabs.length}</span>` : ''}`;
   }
 }
@@ -748,11 +760,70 @@ function renderPanel() {
   const keep = p.dataset.tab === S.tab ? p.scrollTop : 0;
   if (S.tab === 'team' && p.dataset.tab === 'team' && p.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return; // do not steal focus mid-edit
   p.innerHTML = ''; p.dataset.tab = S.tab; delete p.dataset.file;
-  ({ ticket: panelTicket, board: panelBoard, team: panelTeam, files: panelFiles, report: panelReport })[S.tab](p);
+  ({ ticket: panelTicket, agent: panelAgent, board: panelBoard, team: panelTeam, files: panelFiles, report: panelReport })[S.tab](p);
   p.scrollTop = keep;
 }
 
 function acctChip(id, harness) { return id ? `<span class="acct" style="--c:${HCOLOR(harness ?? S.accounts.get(id)?.harness)}">${esc(id)}</span>` : '<span class="acct">unassigned</span>'; }
+
+// ---------- one agent: who it is, what it is doing, everything it did ----------
+const LOG_FILTERS = [['all', 'All'], ['tool', 'Commands'], ['text', 'Messages'], ['err', 'Problems']];
+function panelAgent(p) {
+  const r = cur(); const a = r?.agents.get(S.agent) ?? r?.agents.get(`${S.agent}~`);
+  if (!a) { p.append(h('div', 'empty', 'Click a working agent in the chat or the sidebar to follow it here.')); return; }
+  const live = a.status === 'running' && r.status === 'running';
+  const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
+  const head = h('div', 'aghead');
+  head.append(h('div', 'agtitle', `${glyph(live ? 'working' : a.status === 'done' ? 'accepted' : r.status !== 'running' && a.status === 'running' ? 'paused' : 'failed')}<b>${esc(ROLE_LABEL[a.role] ?? a.role)}${/\.r\d/.test(a.id) ? ' reviewing' : ''}</b><span>${esc(a.title ?? a.id)}</span>`));
+  const facts = [
+    ['Account', a.account ? `${esc(a.account.replace(/~$/, ''))}${a.harness ? ` <small>${esc(HLABEL[a.harness] ?? a.harness)}</small>` : ''}` : '—'],
+    ['Model', `${esc(a.model ?? 'its default')}${a.effort ? ` <small>effort ${esc(a.effort)}</small>` : ''}`],
+    ['Time', `${dur((a.t1 ?? Date.now()) - a.t)}${live ? ' <small>running</small>' : ''}`],
+    ['Commands', String(a.tools ?? 0)],
+    ['Tokens', a.tokens ? `${fmtTok(a.tokens)}${a.cost ? ` <small>$${a.cost.toFixed(2)}</small>` : ''}` : '—'],
+  ];
+  if (a.accounts?.length > 1 || a.handovers) facts.push(['Hand-overs', `${a.handovers ?? 0} <small>${esc((a.accounts ?? []).join(' → '))}</small>`]);
+  head.append(h('div', 'agfacts', facts.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')));
+  const acts = h('div', 'agacts');
+  if (t) { const b = h('button', 'ghost', `Ticket ${esc(t.id)}`); b.type = 'button'; b.onclick = () => openTicket(t.id); acts.append(b); }
+  if (live) {
+    const b = h('button', 'ghost', 'Hand over'); b.type = 'button';
+    b.title = 'Stop this attempt and give the work, with what it has done so far, to another account. Use it when an agent looks stuck.';
+    b.onclick = () => call('POST', '/api/org/agent/handover', { runId: r.id, agentId: a.id }).then(() => toast('Handing over to another account…', false)).catch((e) => toast(e.message));
+    acts.append(b);
+  }
+  const cp = h('button', 'ghost', 'Copy log'); cp.type = 'button';
+  cp.onclick = () => navigator.clipboard.writeText(a.logs.map((l) => `${l.k === 'tool' ? '$ ' : l.k === 'err' ? '! ' : ''}${l.x}`).join('\n')).then(() => toast('Copied', false));
+  acts.append(cp);
+  head.append(acts);
+  if (a.error && !live) head.append(h('div', 'agerr', esc(a.error)));
+  p.append(head);
+  // filters
+  const f = S.agentFilter ?? 'all';
+  const fb = h('div', 'agfilter');
+  for (const [k, label] of LOG_FILTERS) {
+    const n = k === 'all' ? a.logs.length : a.logs.filter((l) => l.k === k).length;
+    const b = h('button', f === k ? 'on' : '', `${label}<span>${n}</span>`); b.type = 'button';
+    b.onclick = () => { S.agentFilter = k; delete p.dataset.agent; schedule(); };
+    fb.append(b);
+  }
+  p.append(fb);
+  const all = a.logs.filter((l) => f === 'all' || l.k === f);
+  const logs = all.slice(-300);
+  if (all.length > logs.length) p.append(h('div', 'note', `Showing the last ${logs.length} of ${all.length}; Copy log has them all.`));
+  const box = h('div', 'aglog');
+  if (!logs.length) box.append(h('div', 'empty', live ? 'Nothing yet…' : 'Nothing logged.'));
+  for (const l of logs) {
+    const row = h('div', `al ${l.k}`);
+    row.innerHTML = `${l.t ? `<span class="at">${new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })}</span>` : '<span class="at"></span>'}${l.k === 'text' ? `<div class="md">${md(String(l.x), r.tickets)}</div>` : `<span class="ax">${l.k === 'tool' ? GLYPH.term : ''}${esc(String(l.x))}</span>`}`;
+    box.append(row);
+  }
+  if (live) box.append(h('div', 'al live', '<span class="at"></span><span class="shimmer">working…</span>'));
+  p.append(box);
+  // follow the end of the log while you are at the bottom; scrolling up stops following
+  p.onscroll = () => { if (S.tab === 'agent') S.agentFollow = p.scrollTop + p.clientHeight >= p.scrollHeight - 40; };
+  requestAnimationFrame(() => { if (S.agentFollow) p.scrollTop = p.scrollHeight; });
+}
 
 function panelTicket(p) {
   const r = cur(); const t = r?.tickets.get(S.ticket);
@@ -792,7 +863,7 @@ function panelTicket(p) {
   }
 }
 
-const COLUMNS = [['To do', ['queued', 'waiting']], ['In progress', ['working', 'rework']], ['In review', ['review']], ['Accepted', ['accepted']], ['Rejected', ['rejected', 'failed', 'blocked']], ['Dropped', ['dropped']]];
+const COLUMNS = [['To do', ['queued', 'waiting', 'paused']], ['In progress', ['working', 'rework']], ['In review', ['review']], ['Accepted', ['accepted']], ['Rejected', ['rejected', 'failed', 'blocked']], ['Dropped', ['dropped']]];
 function panelBoard(p) {
   const r = cur();
   if (!r || !r.tickets.size) { p.append(h('div', 'empty', 'Tickets show here as a board once leads write them: to do, in progress, in review, accepted, rejected.')); return; }
@@ -1264,7 +1335,20 @@ function acceptSuggest() {
 }
 
 // ---------- wiring ----------
+const SEND_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
+const STOP_ICON = '<svg class="ring" viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="16" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="26 100"/></svg><i class="sq"></i>';
+/** While the open chat runs and the box is empty, the send button is a spinning stop button. */
+function sendMode() {
+  const b = $('#send'); const r = cur();
+  const stop = !!r && r.status === 'running' && !$('#input').value.trim();
+  if (b.classList.contains('stopping') === stop) return;
+  b.classList.toggle('stopping', stop);
+  b.innerHTML = stop ? STOP_ICON : SEND_ICON;
+  b.setAttribute('aria-label', stop ? 'Stop' : 'Send');
+  b.title = stop ? 'Stop this chat and everything its agents started' : '';
+}
 async function send() {
+  if ($('#send').classList.contains('stopping')) { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); return; }
   const input = $('#input'); const text = input.value.trim(); if (!text) return;
   closeSuggest();
   if (text.startsWith('/') && !text.startsWith('//')) { input.value = ''; autosize(); await runCommand(text); return; }
@@ -1565,7 +1649,17 @@ async function firstRunSetup() {
 // start up last, once every function and constant above exists
 connect(); loadRoster(); loadDir(''); initLayout();
 // keep the workspace switcher centred over the chat column, whatever the sidebar and panel widths
-new ResizeObserver(() => {
+// the workspace switcher sits over the middle of the chat, moving aside only when it would run into the top bar's ends
+const placeSwitcher = () => {
   const c = $('#center').getBoundingClientRect(); const t = $('.top').getBoundingClientRect();
-  $('.tc').style.left = `${c.left - t.left + c.width / 2}px`;
-}).observe($('#center'));
+  const tc = $('.tc'); const w = tc.getBoundingClientRect().width;
+  const kids = (sel) => [...$(sel).children].map((k) => k.getBoundingClientRect()).filter((r) => r.width);
+  const lo = Math.max(t.left, ...kids('.tl').map((r) => r.right)) - t.left + w / 2 + 16;
+  const hi = Math.min(t.right, ...kids('.tr').map((r) => r.left)) - t.left - w / 2 - 16;
+  const want = c.left - t.left + c.width / 2;
+  tc.style.left = `${hi < lo ? want : Math.max(lo, Math.min(hi, want))}px`;
+};
+const placer = new ResizeObserver(placeSwitcher);
+for (const el of ['#center', '.tl', '.tr', '.tc', ...$('.tr').children]) placer.observe(el instanceof Element ? el : $(el));
+
+$('#input').addEventListener('input', () => sendMode());

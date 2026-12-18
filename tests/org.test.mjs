@@ -270,3 +270,17 @@ test('a review fails closed: a criterion marked met without an anchor is not an 
   assert.ok(INFRA_RE.test('429 Too Many Requests'));
   assert.ok(!INFRA_RE.test('the tests fail: expected 3, got 4'));
 });
+
+test('stopping a chat pauses its in-flight tickets, and Resume carries on from there', async () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)), 90000);
+  org.swarm.stop(run.id);
+  await until(() => run.status === 'stopped' && [...run.org.tickets.values()].every((t) => !['working', 'review', 'rework'].includes(t.status)));
+  assert.ok([...run.org.tickets.values()].some((t) => t.status === 'paused'));
+  assert.ok(run.org.streams.every((s) => !['active', 'planning', 'review'].includes(s.status)));
+  org.resume(run.id);
+  await until(() => run.status !== 'running', 90000);
+  assert.equal(run.status, 'done');
+  assert.ok([...run.org.tickets.values()].every((t) => t.status !== 'paused'));
+});

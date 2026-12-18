@@ -402,6 +402,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
         if (op === '/api/org/approve') { org.approve(runId, { ok: !!j.ok, note: String(j.note ?? '').slice(0, 10000) }); return void res.writeHead(204).end(); }
         if (op === '/api/org/ticket') { org.override(runId, String(j.ticket ?? ''), String(j.action ?? ''), String(j.note ?? '').slice(0, 4000)); return void res.writeHead(204).end(); }
         if (op === '/api/org/stop') { swarm.stop(runId); return void res.writeHead(204).end(); }
+        if (op === '/api/org/agent/handover') { swarm.kick(runId, String(j.agentId ?? '')); return void res.writeHead(204).end(); }
         if (op === '/api/org/resume') { org.resume(runId); return void res.writeHead(204).end(); }
         if (op === '/api/org/budget') { const r = swarm.runs.get(runId); if (!r) return json(res, 404, { error: 'No such chat.' }); r.costBudget = Math.max(0, Math.min(10000, Number(j.budget) || 0)) || null; return void res.writeHead(204).end(); }
         if (op === '/api/org/chat') {

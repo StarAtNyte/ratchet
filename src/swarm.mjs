@@ -156,12 +156,11 @@ export class Swarm {
       rec.harness = acct.harness; rec.account = acct.id;
       acct.task = `${spec.role}: ${spec.title}`;
       this.pool.refresh(acct); this.pool.publish(acct);
-      this.emit({ kind: 'agent.assign', runId: run.id, agentId: id, harness: acct.harness, account: acct.id, attempt });
-      log('sys', `running on ${acct.id}`);
-
       // the model: the role's choice, else the account's; one the provider rejected for this account is skipped
       const model = await this.modelFor(acct, spec.models?.[acct.harness] ?? null);
       const effort = spec.efforts?.[acct.harness] ?? null;
+      this.emit({ kind: 'agent.assign', runId: run.id, agentId: id, harness: acct.harness, account: acct.id, attempt, model: model.id ?? null, effort });
+      log('sys', `running on ${acct.id}${model.id ? ` · ${model.id}` : ''}${effort ? ` · effort ${effort}` : ''}`);
       if (model.note) log('sys', model.note);
 
       const runner = this.settings.mock ? runMock : runCli;
@@ -169,6 +168,7 @@ export class Swarm {
       const timer = AbortSignal.timeout(limitMs);
       // watchdog: an agent that shows no activity for stallMin minutes is stopped and its work handed on
       const stall = new AbortController();
+      rec.kick = () => { rec.kicked = true; stall.abort(); }; // "hand over" from the page: same path as a stall
       let lastAct = Date.now();
       const trail = [];
       const watch = stallMin > 0 ? setInterval(() => { if (Date.now() - lastAct > stallMin * 60000) stall.abort(); }, Math.min(30000, stallMin * 15000)) : null;
@@ -181,8 +181,10 @@ export class Swarm {
         });
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
       finally { if (watch) clearInterval(watch); }
-      if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: `stalled: no activity for ${stallMin} min` };
+      rec.kick = null;
+      if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: rec.kicked ? 'handed over by you' : `stalled: no activity for ${stallMin} min` };
       else if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };
+      rec.kicked = false;
       if (res.usage) this.addUsage(run, rec, acct, res.usage);
       if (res.quota) this.pool.setQuota(acct, res.quota);
       if (res.ok) {
@@ -207,7 +209,7 @@ export class Swarm {
         (acct.badModels ??= new Set()).add(model.id ?? '');
         this.pool.publish(acct);
         log('err', `${acct.id} cannot use model ${model.id ?? '(its configured default)'}; retrying with another model`);
-        this.notice(run, `model|${acct.id}|${model.id ?? ''}`, `${acct.id} rejected the model ${model.id ?? 'set in its own config'} (${err.slice(0, 120)}). Ratchet now uses another model on that account; pick one in the Team editor or fix the harness's config to choose it yourself.`);
+        this.notice(run, `model|${acct.id}`, `${acct.id} rejected the model ${model.id ?? 'set in its own config'} (${err.slice(0, 120)}). Ratchet now uses another model on that account; pick one in the Team editor or fix the harness's config to choose it yourself.`);
         avoid = null;
         continue;
       }
@@ -232,6 +234,14 @@ export class Swarm {
       avoid = spec.pin ? null : acct.harness; // try the other harness next unless pinned
     }
     return this.finish(run, rec, { ok: false, text: '', error: 'gave up after repeated failures' });
+  }
+
+  /** Stop an agent's current attempt and give its work, with what it did so far, to another account. */
+  kick(runId, agentId) {
+    const run = this.runs.get(runId);
+    const rec = run?.agents.get(agentId) ?? run?.agents.get(`${agentId}~`);
+    if (!rec?.kick) throw new Error('That agent is not running.');
+    rec.kick();
   }
 
   /** Something the user should hear about once per run (shown in the chat in organisation mode). */
