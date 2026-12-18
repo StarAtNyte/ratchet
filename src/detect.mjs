@@ -59,8 +59,31 @@ export function searchDirs() {
   return [...dirs];
 }
 
-/** Every harness login this machine has, deduplicated by (harness, config folder). */
-export function detect({ dirs = searchDirs(), home = HOME } = {}) {
+/**
+ * What to register on its own. By default only the plain CLIs with their own logins: claude, codex, agy and opencode.
+ * Extra profiles (wrappers like claude2, folders like ~/.claude-3) are added by hand, or listed in
+ * ~/.ratchet/detect.json: {"accounts":[{"harness":"claude","configDir":"~/.claude-2"},{"harness":"codex"},…]}
+ * (a list replaces the default), or {"all":true} to find every profile on the machine.
+ */
+export function detectConfig(home = HOME) {
+  try { return JSON.parse(readFileSync(join(process.env.RATCHET_HOME ?? join(home, '.ratchet'), 'detect.json'), 'utf8')); } catch { return {}; }
+}
+
+export function detect(opts = {}) {
+  const cfg = opts.config ?? detectConfig(opts.home);
+  const all = detectAll({ ...opts, extras: opts.all ?? cfg.all === true });
+  if (Array.isArray(cfg.accounts)) {
+    return cfg.accounts.filter((a) => a && typeof a.harness === 'string').map((a) => {
+      const configDir = a.configDir ? expand(a.configDir) : null;
+      const hit = all.find((c) => c.harness === a.harness && sameDir(a.harness, c.configDir, configDir));
+      return { harness: a.harness, configDir, bin: a.bin ?? hit?.bin ?? null, via: hit?.via ?? [], signedIn: hasLogin(a.harness, configDir), label: a.label ?? hit?.label ?? (configDir ? basename(configDir).replace(/^\./, '') : a.harness) };
+    });
+  }
+  return all;
+}
+
+/** Every harness login this machine has, deduplicated by (harness, config folder); extras off: plain CLIs only. */
+function detectAll({ dirs = searchDirs(), home = HOME, extras = false } = {}) {
   const found = [];
   const bins = {};
   const add = (c) => {
@@ -83,19 +106,21 @@ export function detect({ dirs = searchDirs(), home = HOME } = {}) {
       seen.add(name);
       const w = readWrapper(path);
       const envKey = w && Object.keys(w.env).find((k) => ENV_OF[k]);
+      if (envKey && !extras) continue;
       if (envKey) {
         // a wrapper: the account is the folder it points at, run with the real CLI
         add({ harness: ENV_OF[envKey], configDir: w.env[envKey], bin: null, via: name });
         continue;
       }
       const harness = BIN[m[1]];
+      if (!extras && harness === 'gemini') continue;
       if (!m[2]) { bins[harness] = path; add({ harness, configDir: null, bin: (process.env.PATH ?? '').split(delimiter).includes(dir) ? null : path, via: name }); }
     }
   }
   // config folders without a wrapper: ~/.claude-3, ~/.codex-account-2, …
   let homeNames = [];
   try { homeNames = readdirSync(home); } catch { /* none */ }
-  for (const name of homeNames) {
+  for (const name of extras ? homeNames : []) {
     const m = /^\.(claude|codex)([-_.].+)$/.exec(name);
     if (!m) continue;
     const p = join(home, name);

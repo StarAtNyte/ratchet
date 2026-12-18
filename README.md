@@ -178,7 +178,16 @@ accounts                   # status, load, done/failed, reset times
 account rm <id>
 ```
 
-The first start registers every login already on the machine. It finds the CLIs on PATH and in common install folders (`claude`, `codex`, `agy`, `opencode`, `gemini`, including `~/.opencode/bin`). It also reads wrapper scripts such as `claude2` (`exec env CLAUDE_CONFIG_DIR=~/.claude-2 claude "$@"`) and registers the folder each one points at as its own account, and it picks up extra config folders such as `~/.claude-3` or `~/.codex-account-2`. **Harnesses** in the top bar runs the same detection at any time. It shows which logins are signed in, connects the ones you tick, signs accounts in (open the sign-in page, paste the code), checks them, includes or excludes them and removes them (click Remove twice to confirm). Whenever new logins appear on the machine, the dialog opens by itself. If a wrapper such as `claude2` points at a signed-in folder while an older Ratchet account of the same number points at an empty one, the account is moved to the wrapper's folder.
+The first start registers the plain CLIs it finds on PATH and in common install folders, each with its own login: `claude`, `codex`, `agy` and `opencode` (including `~/.opencode/bin`). Extra profiles are not added on their own. To choose exactly which accounts are found, list them in `~/.ratchet/detect.json`; the list replaces the default:
+
+```json
+{ "accounts": [
+  { "harness": "claude", "configDir": "~/.claude-2", "label": "claude2" },
+  { "harness": "codex" }, { "harness": "antigravity" }, { "harness": "opencode" }
+] }
+```
+
+`{ "all": true }` instead finds every profile on the machine: wrapper scripts such as `claude2` (`exec env CLAUDE_CONFIG_DIR=~/.claude-2 claude "$@"`), each registered as the folder it points at, extra config folders such as `~/.claude-3` or `~/.codex-account-2`, and `gemini`. **Harnesses** in the top bar runs the same detection at any time. It shows which logins are signed in, connects the ones you tick, signs accounts in (open the sign-in page, paste the code), checks them, includes or excludes them and removes them (click Remove twice to confirm). Whenever new logins appear on the machine, the dialog opens by itself. If a wrapper such as `claude2` points at a signed-in folder while an older Ratchet account of the same number points at an empty one, the account is moved to the wrapper's folder.
 
 Each harness has its own model setting: Claude Code gets `--model` and `--effort`, Codex the SDK's model and reasoning effort, Antigravity and OpenCode `--model`. A model set for a role (above) wins over the account's own. A model a harness rejects for your plan (for example Codex reporting a model is not supported with a ChatGPT account) fails that attempt and the task moves to another account, so fix the model in the harness's own config or pick another in the Team editor.
 

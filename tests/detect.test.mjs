@@ -7,7 +7,7 @@ import { detect, sameDir } from '../src/detect.mjs';
 
 const exe = (p, body) => { writeFileSync(p, body); chmodSync(p, 0o755); };
 
-test('detects CLIs, wrapper scripts and extra config folders', () => {
+test('detects the plain CLIs by default; wrappers and extra folders on request or from a local list', () => {
   const root = mkdtempSync(join(tmpdir(), 'ratchet-detect-'));
   const bin = join(root, 'bin'); const extra = join(root, 'extra'); const home = join(root, 'home');
   for (const d of [bin, extra, home]) mkdirSync(d);
@@ -20,7 +20,14 @@ test('detects CLIs, wrapper scripts and extra config folders', () => {
   mkdirSync(join(home, '.codex-empty'));
   const old = process.env.PATH; process.env.PATH = bin;
   try {
-    const found = detect({ dirs: [bin, extra], home });
+    // by default only the plain CLIs
+    const plain = detect({ dirs: [bin, extra], home, config: {} });
+    assert.deepEqual(plain.map((c) => c.harness).sort(), ['claude', 'codex', 'opencode']);
+    assert.ok(plain.every((c) => !c.configDir), 'no extra profiles on their own');
+    // a local list replaces the default
+    const mine = detect({ dirs: [bin, extra], home, config: { accounts: [{ harness: 'claude', configDir: `${root}/c2` }, { harness: 'codex' }] } });
+    assert.deepEqual(mine.map((c) => [c.harness, c.configDir]), [['claude', `${root}/c2`], ['codex', null]]);
+    const found = detect({ dirs: [bin, extra], home, config: { all: true } });
     const has = (h, dir) => found.find((c) => c.harness === h && sameDir(h, c.configDir, dir));
     assert.ok(has('claude', null));
     assert.ok(has('claude', `${root}/c2`), 'wrapper resolves to its config folder');

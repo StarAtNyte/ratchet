@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 
 export const LIMIT_RE = /(usage limit|(?:hit|reached) your (?:weekly |daily |session )?limit|limit reached|rate.?limit|quota|exceeded your|too many requests|\b429\b|credit balance|try again (?:in|at|later))/i;
 
@@ -99,7 +100,31 @@ function lineSplitter(onLine) {
  * Run one agent turn on a real CLI. Resolves {ok, text, limited, resetAt, error}.
  * onLog({kind:'text'|'tool'|'err'|'sys', text})
  */
-export function runCli({ harness, account, env, cwd, prompt, mode, onLog, signal, addDirs = [] }) {
+/**
+ * Every process an agent starts, at any depth (its shell commands, test runs, builds, servers), inherits a tag in its
+ * environment. Stopping the agent kills all of them, not just the CLI on top: SIGTERM, then SIGKILL after 3 s.
+ */
+export function reap(tag) {
+  if (!existsSync('/proc/self/environ')) return 0; // without /proc only the CLI itself is stopped
+  const needle = `RATCHET_AGENT=${tag}\0`;
+  const found = [];
+  for (const d of readdirSync('/proc')) {
+    if (!/^\d+$/.test(d) || Number(d) === process.pid) continue;
+    try { if (readFileSync(`/proc/${d}/environ`, 'latin1').includes(needle)) found.push(Number(d)); } catch { /* gone, or not ours */ }
+  }
+  for (const pid of found) { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
+  if (found.length) setTimeout(() => { for (const pid of found) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } }, 3000).unref?.();
+  return found.length;
+}
+
+export function runCli(opts) {
+  const tag = randomUUID();
+  const stop = () => reap(tag);
+  opts.signal?.addEventListener('abort', stop, { once: true });
+  return runTagged({ ...opts, env: { ...opts.env, RATCHET_AGENT: tag } }).finally(() => opts.signal?.removeEventListener('abort', stop));
+}
+
+function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, addDirs = [] }) {
   if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model, effort: account?.effort, addDirs });
   if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin, model: account?.model });
   const cmd = account?.bin || 'claude';

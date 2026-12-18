@@ -1139,7 +1139,11 @@ const COMMANDS = [
     S.armDelete = null; if (await chatAct(r.id, { action: 'delete' })) toast('Chat deleted', false);
   } },
   { name: 'resume', hint: 'Continue an interrupted chat where it stopped', needsChat: true, run: (a, r) => call('POST', '/api/org/resume', { runId: r.id }).catch((e) => toast(e.message)) },
-  { name: 'stop', hint: 'Stop the running chat', needsChat: true, run: (a, r) => call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)) },
+  { name: 'stop', args: '[all]', hint: 'Stop the running chat and every process its agents started; /stop all stops every chat', options: () => ['all'], run: (a, r) => {
+    if (a === 'all') return call('POST', '/api/org/stop', { runId: 'all' }).then(() => toast('Stopped every chat', false)).catch((e) => toast(e.message));
+    if (!r) return toast('/stop needs an open chat, or /stop all.');
+    return call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message));
+  } },
   { name: 'mode', args: '<mode>', hint: 'Mode for new chats', options: () => modeNames(), run: (a) => setSel('#mode', a, modeNames()) },
   { name: 'size', args: 'quick|standard|deep', hint: 'How big a new chat may grow', options: () => ['quick', 'standard', 'deep'], run: (a) => setSel('#size', a, ['quick', 'standard', 'deep']) },
   { name: 'plan', hint: 'Approve the director\'s plans before work starts', run: () => setSel('#indep', 'plan', ['plan']) },

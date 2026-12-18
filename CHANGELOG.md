@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Organisation mode
+- Stop halts everything: every process an agent started (shell commands, test runs, builds, servers, even detached ones) carries a tag, and stopping, a timeout or the stall watchdog kills all of them, not just the CLI on top. `/stop all` stops every chat.
+- Detection on its own finds only the plain CLIs (claude, codex, agy, opencode). Extra profiles come from `~/.ratchet/detect.json`: a list of accounts that replaces the default, or `{"all": true}` for every profile on the machine.
 - Reviews fail closed (from Evidra): a criterion counts as met only with an anchor the reader can check (file:line, a command and its output, or a URL); an acceptance without one goes back for rework.
 - Failures are classified: limits, crashes, timeouts and kills say nothing about the ticket and are retried (twice) without using up an attempt.
 - Optimiser: a gain far beyond anything seen (more than 25%, or ten times the noise) is replicated with twice the usual confirmation runs before it can become champion.
