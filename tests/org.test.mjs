@@ -350,3 +350,14 @@ test('the director checks in while the team works, and moves on an agent that on
   assert.ok(run.org.chat.some((c) => c.checkin), 'a check-in was posted');
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('a restart restores a chat by its latest end, not its first', () => {
+  const { dir, swarm } = setup();
+  const root = join(dir, '.ratchet', 'runs', 'x-r1');
+  execFileSync('mkdir', ['-p', root]);
+  writeFileSync(join(root, 'meta.json'), JSON.stringify({ id: 'r1', task: 'g', kind: 'org', mode: 'research', started: 1 }));
+  const ev = [{ kind: 'run.start', runId: 'r1', task: 'g' }, { kind: 'run.end', runId: 'r1', status: 'stopped' }, { kind: 'org.reopen', runId: 'r1' }, { kind: 'run.end', runId: 'r1', status: 'interrupted' }];
+  writeFileSync(join(root, 'events.jsonl'), ev.map((e) => JSON.stringify({ ...e, t: Date.now() })).join('\n') + '\n');
+  swarm.restore(8);
+  assert.equal(swarm.runs.get('r1')?.status, 'interrupted');
+});

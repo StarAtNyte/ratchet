@@ -371,7 +371,9 @@ export class Swarm {
       if (!start) continue;
       let id = start.runId;
       if (this.runs.has(id)) id = `${id}-${f.slice(0, 4)}`;
-      const ended = events.find((e) => e.kind === 'run.end');
+      // the latest end counts, and only if the chat was not reopened or resumed after it
+      const lastI = events.findLastIndex((e) => e.kind === 'run.end');
+      const ended = lastI >= 0 && !events.slice(lastI + 1).some((e) => e.kind === 'org.reopen') ? events[lastI] : null;
       const meta = (() => { try { return JSON.parse(readFileSync(join(root, 'meta.json'), 'utf8')); } catch { return {}; } })();
       const report = events.find((e) => e.kind === 'run.report')?.markdown ?? null;
       const claims = [];
