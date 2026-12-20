@@ -157,6 +157,9 @@ export class Swarm {
       if (kind === 'tool') {
         rec.cmd = String(text);
         const waiting = /^(sleep\b|for i in .*sleep|while .*sleep)/.test(rec.cmd);
+        // where the work runs, said plainly: the last remote place it used, else this machine
+        const place = /\bcolab\b/i.test(rec.cmd) ? 'Colab' : /\bkaggle\s+(kernels|competitions|datasets)\b/i.test(rec.cmd) ? 'Kaggle' : /\b(ssh|modal|runpod|sbatch|srun)\b/.test(rec.cmd) ? 'a remote machine' : null;
+        if (place && place !== rec.where) { rec.where = place; this.emitRaw({ kind: 'agent.where', runId: run.id, agentId: id, where: place }); }
         if (waiting) rec.waitFrom ??= Date.now(); else rec.waitFrom = null;
       }
       // isolation: researchers must not read other researchers' raw notes (only verified claims are shared)

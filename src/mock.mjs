@@ -198,6 +198,9 @@ async function mockOrg(role, prompt, step) {
     await step('text', 'Checking the board.');
     return json({ reply: 'Noted. The team is mid-way: tickets in review are being checked by another model family. Your instruction now goes to every agent that starts from here.', stop: false });
   }
+  if (role === 'org-brief') {
+    return { ok: true, text: 'Where we stand: the baseline reproduces at 41.2 ms; the tiled variant is being measured on this machine.\n\nStuck: nothing.\n\nNext: re-measure at n=2^14.\n\n```json\n{"target":{"metric":"softmax latency (ms)","goal":30,"start":41.2,"better":"lower","best":{"value":30.1,"ticket":"T3","note":"tiled"}}}\n```' };
+  }
   if (role === 'org-triage') {
     const said = /\nUser: ([^\n]*)/.exec(prompt)?.[1] ?? '';
     return json({ reply: /\?|status|how/i.test(said) ? '13 of 28 tickets are accepted; two are unfinished and will continue when you say so.' : 'On it.', action: /\?|status|how/i.test(said) ? 'answer' : /new|also|instead/i.test(said) ? 'new_work' : 'continue' });

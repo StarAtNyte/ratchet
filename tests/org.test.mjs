@@ -361,3 +361,18 @@ test('a restart restores a chat by its latest end, not its first', () => {
   swarm.restore(8);
   assert.equal(swarm.runs.get('r1')?.status, 'interrupted');
 });
+
+test('the director briefs in plain words and keeps the target and the best result', async () => {
+  const { org, swarm, dir } = setup();
+  swarm.settings.checkinMin = 0.001; swarm.settings.mockBriefs = true;
+  org.saveRoster({ limits: { workstreams: 1, tickets: 1, rework: 0, waves: 1, cycles: 1, parallel: 1 } });
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  await until(() => run.org.chat.some((c) => c.brief) || run.status !== 'running', 90000);
+  await until(() => run.status !== 'running', 90000);
+  const b = run.org.chat.find((c) => c.brief);
+  assert.ok(b, 'a briefing was posted');
+  assert.doesNotMatch(b.text, /```/, 'no JSON in the briefing');
+  assert.equal(run.org.target.best.value, 30.1);
+  assert.match(org.liveState(run), /Target: softmax latency/);
+  rmSync(dir, { recursive: true, force: true });
+});

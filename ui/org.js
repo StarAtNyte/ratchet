@@ -47,6 +47,8 @@ function onEvent(e) {
     case 'run.end': { const r = run(e.runId); r.status = e.status; r.endNote = e.note; r.t1 = e.t ?? Date.now(); if (r.approval) r.approval = null; break; }
     case 'org.start': { const r = run(e.runId); Object.assign(r, { org: true, kind: 'org', goal: e.goal, mode: e.mode, independence: e.independence }); if (!e.restored) loadSpaces(); break; }
     case 'org.reopen': { const r = run(e.runId); r.status = 'running'; break; }
+    case 'org.target': run(e.runId).target = e.target; break;
+    case 'agent.where': { const a = run(e.runId).agents.get(e.agentId); if (a) a.where = e.where; break; }
     case 'org.chat': { const r = run(e.runId); r.org = true; r.kind = 'org'; if (!r.chat.some((c) => c.id === e.entry.id && c.t === e.entry.t)) r.chat.push(e.entry); break; }
     case 'org.msg': run(e.runId).msgs.push(e.msg); break;
     case 'org.ticket': run(e.runId).tickets.set(e.ticket.id, e.ticket); break;
@@ -554,6 +556,86 @@ function milestones(r, msgs) {
   for (const it of shown) box.append(h('div', 'fi', `<span class="tm">${clock(it.t)}</span>${it.html}`));
   return box;
 }
+
+/** Where an agent's work runs, in a word. */
+const placeOf = (a) => a?.where ?? (a?.logs?.some((l) => l.k === 'tool' && /\bcolab\b/i.test(l.x)) ? 'Colab' : a?.logs?.some((l) => l.k === 'tool' && /\bkaggle\s+(kernels|competitions)/i.test(l.x)) ? 'Kaggle' : null);
+const firstOf = (x) => { const p = String(x ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim(); const m = /^(.{15,240}?[.!?])(\s|$)/.exec(p); return m ? m[1] : p.slice(0, 240); };
+const fmtNum = (v) => (Math.abs(v) >= 100 ? v.toFixed(1) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(3)).replace(/\.?0+$/, '');
+/** The number the goal is about: where it started, the best so far, the target. */
+function goalCard(r) {
+  const tg = r.target;
+  const better = tg.better === 'lower' ? -1 : 1;
+  const res = [...r.tickets.values()].flatMap((t) => (t.attempts ?? []).flatMap((a) => (a.results ?? []).map((x) => ({ ...x, t }))));
+  const acc = res.filter((x) => x.t.status === 'accepted');
+  const bestAcc = acc.reduce((b, x) => (!b || better * (x.value - b.value) > 0 ? x : b), null);
+  const best = tg.best && (!bestAcc || better * (tg.best.value - bestAcc.value) >= 0) ? { value: tg.best.value, label: `${tg.best.ticket ?? ''}${tg.best.note ? ` · ${tg.best.note}` : ''}` } : bestAcc ? { value: bestAcc.value, label: `${bestAcc.t.id} · ${bestAcc.what}` } : null;
+  const start = tg.start; const goal = tg.goal;
+  const pct = start != null && goal != null && best && goal !== start ? Math.max(0, Math.min(1, (best.value - start) / (goal - start))) : 0;
+  const d = h('div', 'goalcard');
+  d.innerHTML = `<div class="gtop"><span class="gm">${esc(tg.metric)}</span><span class="gv"><span><small>start</small>${start != null ? fmtNum(start) : '—'}</span><span class="b"><small>best so far</small>${best ? fmtNum(best.value) : '—'}</span><span><small>target</small>${goal != null ? fmtNum(goal) : '—'}</span></span></div><div class="gbar"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>${best ? `<div class="gnote">best: ${esc(best.label)}</div>` : ''}`;
+  if (res.length) {
+    const rows = [...res].sort((a, b) => better * (b.value - a.value)).slice(0, 8);
+    const tb = h('div', 'gres');
+    tb.innerHTML = rows.map((x) => { const base = x.baseline ?? start; const dv = base != null ? x.value - base : null; return `<div class="gr"><span class="w">${esc(x.what || x.t.title)} <button type="button" class="cite" data-ticket="${esc(x.t.id)}">${esc(x.t.id)}</button></span><span class="pl">${esc(x.where && x.where !== 'local' ? x.where : 'this machine')}</span><span class="v">${fmtNum(x.value)}</span><span class="dv ${dv == null ? '' : better * dv > 0 ? 'up' : better * dv < 0 ? 'down' : ''}">${dv == null ? '' : `${dv > 0 ? '+' : ''}${fmtNum(dv)}`}</span><span class="st ${x.t.status}">${esc(x.t.status === 'accepted' ? 'accepted' : x.t.status === 'review' ? 'in review' : x.t.status)}</span></div>`; }).join('');
+    d.append(tb);
+  }
+  return d;
+}
+/** The conversation's middle: the lead's planning and reviews, and one live card per sub-agent's ticket. */
+const TERM = new Set(['accepted', 'rejected', 'dropped', 'failed', 'blocked']);
+/** A task that ended without mattering to you: dropped because a restart or another cycle replaced it. */
+const quietDrop = (t) => t.status === 'dropped' && /superseded/.test(t.note ?? '');
+function transcript(r, msgs, placed) {
+  const frag = document.createDocumentFragment();
+  // a finished task shows where it finished; one still going shows at the bottom, live
+  if (!r._lastMsg) { r._lastMsg = new Map(); for (const m of r.msgs) if (m.ticket) r._lastMsg.set(m.ticket, m); }
+  for (const m of msgs) {
+    if (m.ticket) {
+      const t = r.tickets.get(m.ticket);
+      if (!t || placed.has(t.id) || !TERM.has(t.status) || quietDrop(t) || r._lastMsg.get(t.id) !== m) continue;
+      placed.add(t.id);
+      frag.append(ticketCard(r, t));
+    } else if (m.kind === 'plan' && /^S\d+$/.test(m.from) && !/^Resumed:/.test(m.text ?? '')) {
+      const s = r.streams.get(m.from);
+      const n = String(m.text).split('\n').filter((l) => /^T\d+/.test(l)).length;
+      frag.append(h('div', 'leadline', `<span class="mk lead">Lead</span><span><b>${esc(s?.title ?? m.from)}</b>: ${n ? `split it into ${n} task${n === 1 ? '' : 's'}` : esc(firstOf(m.text))}</span><span class="tm">${clock(m.t)}</span>`));
+    } else if (m.kind === 'review' && /^S\d+$/.test(m.from) && !/^Resumed:/.test(m.text ?? '')) {
+      const s = r.streams.get(m.from);
+      frag.append(h('div', 'leadline', `<span class="mk lead">Lead</span><span><b>${esc(s?.title ?? m.from)}</b>: ${esc(firstOf(m.text))}</span><span class="tm">${clock(m.t)}</span>`));
+    }
+  }
+  return frag;
+}
+const HSHORT = { antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', gemini: 'Gemini' };
+/** One sub-agent's task, like an agent card in a Claude Code transcript: who, on what model, doing what, where, and how it ended. */
+function ticketCard(r, t) {
+  const ags = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`));
+  const workers = ags.filter((a) => /\.a\d+$/.test(a.id)); const reviewers = ags.filter((a) => /\.r\d+$/.test(a.id));
+  const w = workers.at(-1); const rv = reviewers.at(-1);
+  const live = ags.filter((a) => a.status === 'running').at(-1);
+  const msgs = r.msgs.filter((m) => m.ticket === t.id);
+  const lastRev = msgs.filter((m) => m.kind === 'review' && m.verdict).at(-1);
+  const res = (t.attempts ?? []).at(-1)?.results ?? [];
+  const model = (a) => (!a ? '' : a.model && new RegExp(`^${a.harness === 'antigravity' ? 'gemini' : a.harness}`, 'i').test(a.model) ? a.model : `${HSHORT[a.harness] ?? a.harness ?? ''}${a.model ? ` ${a.model}` : ''}`);
+  const where = placeOf(live ?? w);
+  const role = ROLE_LABEL[t.role] ?? t.role;
+  let line = '';
+  if (live && live === rv) line = `<span class="dim">${esc(model(rv))} is reviewing it against ${t.acceptance?.length ?? 0} criteria…</span>`;
+  else if (live) {
+    const tl = live.logs.filter((l) => l.k === 'tool'); let k = tl.length; while (k > 0 && /^(sleep\b|for i in .*sleep)/.test(String(tl[k - 1].x))) k--;
+    const waitFrom = k < tl.length ? tl[k].t : null;
+    const said = saying(live);
+    line = `${waitFrom && Date.now() - waitFrom > 5 * 60000 ? `<span class="waitj">waiting on an outside job · ${dur(Date.now() - waitFrom)}</span>` : ''}${said ? esc(said) : `<span class="dim">${live.account ? 'starting…' : 'waiting for a free account'}</span>`}`;
+  } else if (lastRev) line = `<span class="by">${esc(model(rv) || 'Reviewer')}:</span> ${esc(firstOf(lastRev.text))}`;
+  else if ((t.status === 'waiting' || t.status === 'queued') && t.deps?.length) line = `<span class="dim">starts after</span> ${t.deps.map((d) => { const x = r.tickets.get(d); return x ? `${esc(x.title)} <span class="dim">(${esc(x.status)})</span>` : esc(d); }).join(', ')}`;
+  else if (t.note) line = esc(firstOf(t.note));
+  const verdict = { accepted: 'accepted', rework: 'sent back', rejected: 'rejected', blocked: 'blocked', dropped: 'dropped', failed: 'failed', review: 'in review', working: 'working', waiting: 'waiting', queued: 'queued', paused: 'paused' }[t.status] ?? t.status;
+  const d = h('button', `tcard ${t.status}`);
+  d.type = 'button';
+  d.innerHTML = `${glyph(t.status)}<span class="tt"><span class="who"><b>${esc(role)}</b>${w ? `<span class="mdl">${esc(model(w))}</span>` : ''}</span><span class="ttl">${esc(t.title)}</span></span><span class="meta">${where ? `<span class="pl">${esc(where)}</span>` : ''}${live ? `<span data-since="${live.t}">${dur(Date.now() - live.t)}</span>` : ''}${(t.attempts?.length ?? 0) > 1 ? `<span>try ${t.attempts.length}</span>` : ''}<span class="st ${t.status}">${esc(verdict)}</span></span>${line ? `<span class="ln">${line}</span>` : ''}${res.length ? `<span class="rs">${res.slice(0, 3).map((x) => `<span>${esc(x.what || x.metric)} <b>${fmtNum(x.value)}</b>${x.baseline != null ? ` <small>(was ${fmtNum(x.baseline)})</small>` : ''}</span>`).join('')}</span>` : ''}`;
+  d.onclick = () => (live ? openAgent(live.id) : openTicket(t.id));
+  return d;
+}
 /** When an agent last did something you can see: a command, a message, a log line. */
 const lastAt = (a) => a.logs.at(-1)?.t ?? a.t;
 /** The first sentence of what an agent last said about its work, in its own words. */
@@ -583,7 +665,12 @@ function liveBlock(r) {
   box.append(h('div', 'lhead', `<span class="spin"></span><span class="shimmer">${esc(r.phaseText ?? (running.length ? 'Working' : 'Thinking'))}</span>${running.length ? `<span class="n">${running.length - waiting} working${waiting ? ` · ${waiting} waiting for an account` : ''}</span>` : ''}`));
   // grouped by workstream, each with its progress, so you can see which line of work is moving
   const groups = new Map();
-  for (const a of running) {
+  // the tasks still going, as live cards; then the lead's and the director's own work
+  const cyc = Math.max(0, ...[...r.streams.values()].map((s) => s.cycle ?? 0));
+  const open = [...r.tickets.values()].filter((t) => !TERM.has(t.status) && (t.cycle ?? cyc) === cyc)
+    .sort((a, b) => ['working', 'rework', 'review'].includes(b.status) - ['working', 'rework', 'review'].includes(a.status));
+  for (const t of open) box.append(ticketCard(r, t));
+  for (const a of running.filter((x) => !/^T\d+\./.test(x.id))) {
     const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
     const sid = t?.stream ?? (/^lead\.(S\d+)/.exec(a.id)?.[1]) ?? '';
     if (!groups.has(sid)) groups.set(sid, []);
@@ -640,12 +727,14 @@ function renderThread() {
   // old model-rejection notices (now kept in the agent's own log) and repeated resume lines only break up the story
   const chat = [...r.chat].sort((a, b) => a.t - b.t).filter((c, i, all) => !(c.note && /rejected the model/.test(c.text ?? '')) && !(c.note && /^Picking up where we stopped/.test(c.text ?? '') && all.slice(i + 1).some((x) => x.from === 'user' || /^Picking up/.test(x.text ?? ''))));
   let mi = 0; const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
+  const placed = new Set(); r._lastMsg = null;
+  if (r.target) col.append(goalCard(r));
   chat.forEach((c, idx) => {
     const group = []; while (mi < msgs.length && msgs[mi].t <= c.t) group.push(msgs[mi++]);
-    if (group.length) col.append(stepsBlock(r, group, `${r.id}:${idx}`));
+    if (group.length) col.append(transcript(r, group, placed));
     if (c.from === 'user') { col.append(h('div', 'msg-user', `<div class="bubble">${esc(c.text)}</div>`)); return; }
-    const d = h('div', `msg-dir${c.error ? ' error' : ''}${c.checkin ? ' checkin' : ''}`);
-    d.innerHTML = `${c.report ? `<div class="who"><span class="tag">Report · cycle ${c.cycle ?? 1}</span><span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span></div>` : ''}<div class="md">${md(c.text, tickets)}</div>`;
+    const d = h('div', `msg-dir${c.error ? ' error' : ''}${c.checkin ? ' checkin' : ''}${c.brief ? ' brief' : ''}`);
+    d.innerHTML = `${c.brief ? '<div class="who"><span class="tag">Briefing</span></div>' : ''}${c.report ? `<div class="who"><span class="tag">Report · cycle ${c.cycle ?? 1}</span><span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span></div>` : ''}<div class="md">${md(c.text, tickets)}</div>`;
     if (c.plan?.length) {
       const p = h('div', 'plan');
       for (const w of c.plan) p.append(h('div', 'ws-i', `<div class="wh"><b>${esc(w.title)}</b><span class="k">${esc(w.kind ?? '')}</span></div><p>${esc(w.objective ?? '')}</p>${w.acceptance?.length ? `<ul>${w.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}`));
@@ -660,7 +749,7 @@ function renderThread() {
     col.append(d);
   });
   const rest = msgs.slice(mi);
-  if (rest.length) col.append(stepsBlock(r, rest, `${r.id}:tail:${chat.length}`));
+  if (rest.length) col.append(transcript(r, rest, placed));
   if (r.status === 'running' && !r.approval) col.append(liveBlock(r));
   if (r.approval) {
     const card = h('div', 'card');

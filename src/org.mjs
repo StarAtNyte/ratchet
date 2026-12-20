@@ -136,6 +136,9 @@ class Gate {
   constructor(signal) { this.p = new Promise((r) => { this.resolve = r; signal.addEventListener('abort', () => r({ ok: false, aborted: true }), { once: true }); }); }
 }
 
+/** Where an agent's work ran: Colab, Kaggle, a remote machine, or this machine. */
+function whereOf(rec) { return rec?.where ?? 'local'; }
+
 /** Messages that only mean "go on": no need to ask the director what they want. */
 const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*$/i;
 
@@ -248,7 +251,7 @@ export class Org {
   }
 
   persist(run) {
-    try { writeFileSync(join(run.root, 'org.json'), JSON.stringify({ goal: run.org.goal, cycle: run.org.cycle, streams: run.org.streams, tickets: [...run.org.tickets.values()] }, null, 2)); } catch { /* best effort */ }
+    try { writeFileSync(join(run.root, 'org.json'), JSON.stringify({ goal: run.org.goal, target: run.org.target ?? null, cycle: run.org.cycle, streams: run.org.streams, tickets: [...run.org.tickets.values()] }, null, 2)); } catch { /* best effort */ }
   }
 
   /** Start one agent in a role: restricted to the role's accounts, falling back to any account. */
@@ -321,7 +324,7 @@ export class Org {
   init(run, goal, independence, prior = {}) {
     run.org = {
       goal, independence, roster: this.currentRoster(), streams: prior.streams ?? [], tickets: prior.tickets ?? new Map(),
-      chat: prior.chat ?? [], reports: prior.reports ?? [], cycle: prior.cycle ?? 0, tseq: prior.tseq ?? 0, mseq: prior.mseq ?? 0, cseq: prior.cseq ?? 0, sseq: prior.sseq ?? 0, chats: 0, gate: null,
+      chat: prior.chat ?? [], reports: prior.reports ?? [], target: prior.target ?? null, cycle: prior.cycle ?? 0, tseq: prior.tseq ?? 0, mseq: prior.mseq ?? 0, cseq: prior.cseq ?? 0, sseq: prior.sseq ?? 0, chats: 0, gate: null,
     };
     run.followups ??= [];
   }
@@ -340,7 +343,7 @@ export class Org {
    */
   watch(run) {
     const every = (this.settings.checkinMin ?? 10) * 60000;
-    let last = Date.now(); let lastSig = '';
+    let last = Date.now() - Math.max(0, every - 120000); let lastSig = ''; // the first briefing about two minutes in
     const tick = () => {
       try {
         if (run.abort.signal.aborted || run.status !== 'running') return;
@@ -371,6 +374,22 @@ export class Org {
         const sig = live.map((a) => `${a.id}:${a.saidAt ?? 0}`).join('|');
         if (now - last < every || (sig === lastSig && now - last < every * 3)) return;
         last = now; lastSig = sig;
+        if (!this.settings.mock || this.settings.mockBriefs) {
+          if (run.org.briefing) return;
+          run.org.briefing = true;
+          this.brief(run).then((ok) => { if (!ok) this.checkin(run, live, queued); }).catch(() => this.checkin(run, live, queued)).finally(() => { run.org.briefing = false; });
+          return;
+        }
+        this.checkin(run, live, queued);
+      } catch { /* a check-in never breaks the run */ }
+    };
+    return setInterval(tick, Math.min(60000, every / 2));
+  }
+
+  /** The plain check-in, when no briefing could be written. */
+  checkin(run, live, queued) {
+    try {
+        const now = Date.now();
         const O = run.org; const ts = [...O.tickets.values()].filter((t) => t.cycle === O.cycle);
         const acc = ts.filter((t) => t.status === 'accepted').length;
         const lines = live.slice(0, 10).map((a) => {
@@ -382,9 +401,48 @@ export class Org {
         });
         const waiting = ts.filter((t) => t.status === 'waiting').length;
         this.chat(run, 'director', `Check-in: ${live.length} working, ${acc}/${ts.length} accepted this cycle${waiting ? `, ${waiting} waiting on others` : ''}${queued.length ? `, ${queued.length} waiting for a free account` : ''}.\n${lines.join('\n')}${live.length > 10 ? `\n- and ${live.length - 10} more` : ''}`, { note: true, checkin: true });
-      } catch { /* a check-in never breaks the run */ }
-    };
-    return setInterval(tick, Math.min(60000, every / 2));
+    } catch { /* never breaks the run */ }
+  }
+
+  /** The number the goal is about, when there is one: { metric, goal, start, better }. */
+  setTarget(run, t) {
+    if (!t || typeof t !== 'object') return;
+    const num = (x) => (x === null || x === '' || !Number.isFinite(Number(x)) ? null : Number(x));
+    const target = { metric: clip(t.metric, 160) || 'score', goal: num(t.goal), start: num(t.start), better: t.better === 'lower' ? 'lower' : 'higher', best: t.best && num(t.best.value) !== null ? { value: num(t.best.value), ticket: clip(t.best.ticket, 12), note: clip(t.best.note, 200) } : run.org.target?.best ?? null };
+    if (target.goal === null && target.start === null && !target.best) return;
+    run.org.target = target;
+    this.emit({ kind: 'org.target', runId: run.id, target });
+  }
+
+  /** What the team is doing right now, for the director's briefings and answers. */
+  liveState(run) {
+    const now = Date.now();
+    const live = [...run.agents.values()].filter((a) => a.running);
+    const O = run.org;
+    const results = [...O.tickets.values()].flatMap((t) => (t.attempts ?? []).flatMap((a) => (a.results ?? []).map((x) => `${t.id} (${t.status}) ${x.what}: ${x.metric} = ${x.value}${x.baseline !== null ? ` (baseline ${x.baseline})` : ''} on ${x.where}`))).slice(-30);
+    const lines = live.map((a) => {
+      const mins = Math.round((now - (a.t0 ?? now)) / 60000);
+      const wait = a.waitFrom ? `, only waiting for ${Math.round((now - a.waitFrom) / 60000)} min` : '';
+      return `- ${this.agentName(run, a)} [${a.id}] on ${a.account ?? 'no account yet'}, runs ${whereOf(a) === 'local' ? 'on this machine' : `on ${whereOf(a)}`}, ${mins} min${wait}. Last said: ${firstSentence(a.said) || 'nothing yet'} Last command: ${clip(a.cmd ?? 'none', 160)}`;
+    });
+    const tg = O.target;
+    return `${tg ? `Target: ${tg.metric}: ${tg.start ?? '?'} now, ${tg.goal ?? '?'} wanted (${tg.better} is better)${tg.best ? `; best so far ${tg.best.value} (${tg.best.ticket}${tg.best.note ? `, ${tg.best.note}` : ''})` : ''}.\n` : ''}Agents running now (${live.length}):\n${lines.join('\n') || '- none'}\n${results.length ? `Measured results so far:\n${results.join('\n')}\n` : ''}`;
+  }
+
+  /** The director's briefing: where things stand, what is being tried and where, what is stuck, what comes next. */
+  async brief(run) {
+    const n = (run.org.briefs = (run.org.briefs ?? 0) + 1);
+    const res = await this.call(run, 'director', {
+      id: `brief${n}`, title: 'Briefing', parent: 'director', priority: true,
+      prompt: `[[ROLE:org-brief]]\nYou are the director, watching your team work on the user's goal. The user cannot follow the agents' raw logs; tell them plainly what is going on.\nGoal: ${clip(run.org.goal, 2000)}\n\nTicket ledger:\n${this.ledger(run)}\n\n${this.liveState(run)}\nWrite a short briefing (under 150 words, plain words, no jargon the user did not use, no ticket ids without what they are): where things stand against the goal, what is being tried right now and where it runs (this machine, Colab, Kaggle), what is stuck and why, and what comes next. Then ONE JSON block. If the goal is a number to move, fill "target" (the start from the workspace, the best accepted result so far, with its ticket); else null.\n\`\`\`json\n{"target":{"metric":"","goal":0,"start":0,"better":"higher|lower","best":{"value":0,"ticket":"","note":""}}}\n\`\`\``,
+    });
+    if (!res.ok) return false;
+    const j = extractJson(res.text);
+    if (j?.target) this.setTarget(run, j.target);
+    const text = res.text.replace(/\`\`\`[\s\S]*?\`\`\`/g, '').trim();
+    if (!text) return false;
+    this.chat(run, 'director', text, { note: true, brief: true });
+    return true;
   }
 
   agentName(run, a) {
@@ -429,7 +487,7 @@ export class Org {
     const can = this.resumable(run);
     const res = await this.call(run, 'director', {
       id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
-      prompt: `[[ROLE:org-triage]]\nYou are the director of an AI organisation. The team is not working right now (the chat is ${run.status}${can ? ', with unfinished work it can pick up' : ''}). The user just wrote to you.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above. Then choose what happens: "answer" if they only asked something or chatted (status, results, explanations); "continue" if they want the unfinished work to go on (as it stands, or with this as an extra instruction); "new_work" if they ask for something the current work does not cover.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","action":"answer|continue|new_work"}\n\`\`\``,
+      prompt: `[[ROLE:org-triage]]\nYou are the director of an AI organisation. The team is not working right now (the chat is ${run.status}${can ? ', with unfinished work it can pick up' : ''}). The user just wrote to you.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nAnswer briefly, concretely and in plain words from the state above. Then choose what happens: "answer" if they only asked something or chatted (status, results, explanations); "continue" if they want the unfinished work to go on (as it stands, or with this as an extra instruction); "new_work" if they ask for something the current work does not cover.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","action":"answer|continue|new_work"}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
     const action = ['answer', 'continue', 'new_work'].includes(j?.action) ? j.action : 'answer';
@@ -498,7 +556,7 @@ export class Org {
     const n = ++run.org.chats;
     const res = await this.call(run, 'director', {
       id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
-      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above (do not start new work yourself). Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
+      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nYou watch the team; the agents work on their own and cannot be asked directly, so answer for them: briefly, concretely and in plain words from the state above (what each line of work is doing, where it runs, what it measured, what is stuck). Do not start new work yourself. Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
     if (j?.team) this.applyTeam(run, j.team);
@@ -551,6 +609,7 @@ export class Org {
         else if (e.kind === 'run.report') prior.reports.push(e.markdown);
         else if (e.kind === 'org.start') { goal = e.goal; independence = e.independence === 'plan' ? 'plan' : 'full'; }
         else if (e.kind === 'org.status' && e.cycle) prior.cycle = e.cycle;
+        else if (e.kind === 'org.target') prior.target = e.target;
       }
     } catch { /* nothing on disk */ }
     prior.tseq = prior.tickets.size; prior.sseq = prior.streams.length; prior.cseq = prior.chat.length; prior.mseq = 100000;
@@ -651,7 +710,7 @@ export class Org {
       const id = `plan${O.cycle}${round > 1 ? `.${round}` : ''}`;
       const res = await this.call(run, 'director', {
         id, title: `Plan cycle ${O.cycle}`, parent: null,
-        prompt: `[[ROLE:org-plan]]\nYou are the director (the orchestrator) of an AI organisation working in this workspace. You own the user's goal: split it into workstreams, each run by a project lead with researchers, engineers and reviewers, and sign off at the end. Do not do the work yourself; inspect the workspace only enough to plan well.\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\nConversation with the user so far:\n${O.chat.slice(-12).map((c) => `${c.from}: ${clip(c.text, 1500)}`).join('\n')}\n\n${this.swarm.memory()}${last ? `This is cycle ${O.cycle}. The previous cycle's report:\n${clip(last, 6000)}\n\nDo not redo accepted work; close the gaps it names.\n\n` : ''}${revision ? `The user sent your previous plan back with this note; revise accordingly:\n${revision}\n\n` : ''}${modeRules(run.mode, 'plan')}Rules: 1 to ${limits.workstreams} workstreams with clear, non-overlapping boundaries (one is right for a small goal). Give each acceptance criteria a reviewer can check: a command and its expected output, a file that must exist, a number to beat, or a question answered with cited evidence. For open research include, across the workstreams, a literature line, an invention line (a new method, prototyped and measured) and a falsification line. For building include tests.\nFirst decide whether the latest user message needs the team at all. Greetings, small talk, and questions you can answer yourself by reading the workspace (what is this, where does it stand, what does X do, what should we do next) do NOT: answer them fully and directly in "reply" (as long as the answer needs, in plain prose, with no plan) and set "mode":"answer" with no workstreams. Only goals that need work done (changes, experiments, research with deliverables, reviews of code) get "mode":"work" and workstreams; when the request is ambiguous, answer and offer what the team could do.\nIf the user asks to change who plays which role or which model a harness runs (for example "use Codex as director", "reviewers on Claude opus"), set "team" to the change, e.g. {"director":{"harnesses":["codex"],"models":{"codex":"gpt-6.3-astra"},"efforts":{"codex":"high"}},"reviewer":{"models":{"claude":"opus"}}} (roles: director, lead, researcher, engineer, reviewer; harnesses: claude, codex, antigravity, opencode), confirm it in "reply", and use "mode":"answer" unless they also asked for work.\nFor work, start with a short message to the user (what you will do and why, 2-5 sentences). Then ONE JSON block:\n\`\`\`json\n{"mode":"answer|work","reply":"message to the user","team":null,"done":false,"workstreams":[{"title":"short","objective":"what it must establish or deliver","kind":"research|build|experiment|analysis","acceptance":["checkable criterion"],"brief":"what the lead needs to know"}]}\n\`\`\`\nSet "done": true with no workstreams only if the goal is already met.`,
+        prompt: `[[ROLE:org-plan]]\nYou are the director (the orchestrator) of an AI organisation working in this workspace. You own the user's goal: split it into workstreams, each run by a project lead with researchers, engineers and reviewers, and sign off at the end. Do not do the work yourself; inspect the workspace only enough to plan well.\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\nConversation with the user so far:\n${O.chat.slice(-12).map((c) => `${c.from}: ${clip(c.text, 1500)}`).join('\n')}\n\n${this.swarm.memory()}${last ? `This is cycle ${O.cycle}. The previous cycle's report:\n${clip(last, 6000)}\n\nDo not redo accepted work; close the gaps it names.\n\n` : ''}${revision ? `The user sent your previous plan back with this note; revise accordingly:\n${revision}\n\n` : ''}${modeRules(run.mode, 'plan')}Rules: 1 to ${limits.workstreams} workstreams with clear, non-overlapping boundaries (one is right for a small goal). Give each acceptance criteria a reviewer can check: a command and its expected output, a file that must exist, a number to beat, or a question answered with cited evidence. For open research include, across the workstreams, a literature line, an invention line (a new method, prototyped and measured) and a falsification line. For building include tests.\nFirst decide whether the latest user message needs the team at all. Greetings, small talk, and questions you can answer yourself by reading the workspace (what is this, where does it stand, what does X do, what should we do next) do NOT: answer them fully and directly in "reply" (as long as the answer needs, in plain prose, with no plan) and set "mode":"answer" with no workstreams. Only goals that need work done (changes, experiments, research with deliverables, reviews of code) get "mode":"work" and workstreams; when the request is ambiguous, answer and offer what the team could do.\nIf the user asks to change who plays which role or which model a harness runs (for example "use Codex as director", "reviewers on Claude opus"), set "team" to the change, e.g. {"director":{"harnesses":["codex"],"models":{"codex":"gpt-6.3-astra"},"efforts":{"codex":"high"}},"reviewer":{"models":{"claude":"opus"}}} (roles: director, lead, researcher, engineer, reviewer; harnesses: claude, codex, antigravity, opencode), confirm it in "reply", and use "mode":"answer" unless they also asked for work.\nFor work, start with a short message to the user (what you will do and why, 2-5 sentences). Then ONE JSON block:\n\`\`\`json\n{"mode":"answer|work","reply":"message to the user","team":null,"done":false,"target":null,"workstreams":[{"title":"short","objective":"what it must establish or deliver","kind":"research|build|experiment|analysis","acceptance":["checkable criterion"],"brief":"what the lead needs to know"}]}\n\`\`\`\nSet "done": true with no workstreams only if the goal is already met. When the goal is a number to move (a score, a latency, an accuracy), set "target" to {"metric":"what is measured and on what","goal":70,"start":49.03,"better":"higher|lower"} with the start taken from the workspace; otherwise leave it null.`,
       });
       if (run.abort.signal.aborted) return null;
       const j = res.ok ? extractJson(res.text) : null;
@@ -659,6 +718,7 @@ export class Org {
       if (j.team && this.applyTeam(run, j.team)) this.msg(run, { from: 'director', to: 'team', kind: 'note', text: `Team changed: ${JSON.stringify(j.team)}` });
       const plan = { reply: String(j.reply ?? res.text.replace(/```[\s\S]*```/g, '').trim()), done: j.done === true, answer: j.mode === 'answer', workstreams: (Array.isArray(j.workstreams) ? j.workstreams : []).slice(0, limits.workstreams) };
       if (plan.answer && !plan.workstreams.length) { this.chat(run, 'director', plan.reply); return plan; } // a conversational turn: no plan, no approval
+      this.setTarget(run, j.target);
       this.chat(run, 'director', plan.reply, { plan: plan.workstreams.map((w) => ({ title: w.title, objective: w.objective, kind: w.kind, acceptance: list(w.acceptance) })) });
       if (O.independence !== 'plan' || plan.done) return plan;
       const answer = await this.checkpoint(run, { kind: 'plan', text: 'Approve this plan, or reply with what to change.' });
@@ -865,7 +925,7 @@ export class Org {
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"results":[{"what":"the variant you measured, in a few words","metric":"what was measured, on what data","value":0,"baseline":0,"where":"local|colab|kaggle|other"}],"status":"done|blocked","blocker":""}\n\`\`\`\nList in "results" every number you measured that bears on the goal (leave it empty if you measured nothing).`,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};
@@ -874,6 +934,7 @@ export class Org {
         n, agent: rec.id ?? wid, account: rec.account, harness: rec.harness, ok: work.ok,
         summary: clip(j?.summary ?? (work.ok ? work.text : work.error), 3000), artifacts: list(j?.artifacts).slice(0, 20),
         evidence: (Array.isArray(j?.evidence) ? j.evidence : []).slice(0, 20).map((e) => ({ claim: clip(e.claim, 400), source: clip(e.source, 400) })), review: null,
+        results: (Array.isArray(j?.results) ? j.results : []).filter((x) => x && Number.isFinite(Number(x.value))).slice(0, 12).map((x) => ({ what: clip(x.what, 160), metric: clip(x.metric, 160), value: Number(x.value), baseline: Number.isFinite(Number(x.baseline)) && x.baseline !== null && x.baseline !== '' ? Number(x.baseline) : null, where: clip(x.where, 20) || whereOf(rec) })),
       };
       t.attempts.push(attempt);
       if (TERMINAL.has(t.status)) { this.setTicket(run, t); return; } // you accepted or rejected it while it ran
