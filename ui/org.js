@@ -539,6 +539,10 @@ function milestones(r, msgs) {
     } else if (m.kind === 'review' && /^S\d+$/.test(m.from)) {
       const s = r.streams.get(m.from);
       items.push({ t: m.t, html: `<span class="mk lead">lead</span><b>${esc(s?.title ?? m.from)}</b><span class="why">${esc(first(m.text))}</span>` });
+    } else if (m.kind === 'submission' && t) {
+      items.push({ t: m.t, html: `<span class="mk sub">submitted</span>${name}<span class="why">${esc(first(m.text))}</span>` });
+    } else if (m.kind === 'note' && t && /^Blocked/i.test(m.text ?? '')) {
+      items.push({ t: m.t, html: `<span class="mk no">blocked</span>${name}<span class="why">${esc(first(String(m.text).replace(/^Blocked:\s*/i, '')))}</span>` });
     } else if (m.kind === 'note' && /^Merged /.test(m.text ?? '')) {
       items.push({ t: m.t, html: `<span class="mk ok">merged</span><span class="why">${esc(first(m.text))}</span>` });
     }
@@ -685,8 +689,8 @@ function renderComposer() {
   if (fresh) loadEstimate();
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   const canResume = !fresh && r.status !== 'running' && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status));
-  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : canResume ? 'Continue: the unfinished tickets pick up again, with your message…' : 'Follow up: starts another cycle with this direction…';
-  $('#composerHint').textContent = fresh || r.status === 'running' ? '' : canResume ? 'Sending resumes the unfinished tickets' : 'Sending starts another cycle';
+  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : canResume ? 'Ask about it, or say continue to pick the work up again…' : 'Ask about the results, or ask for more work…';
+  $('#composerHint').textContent = fresh || r.status === 'running' ? '' : canResume ? 'Say “continue” to resume the unfinished tickets; questions are just answered' : 'Questions are answered; ask for more work to start another cycle';
   sendMode();
 }
 

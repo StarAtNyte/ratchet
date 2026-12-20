@@ -867,3 +867,14 @@ textarea.nbedit { min-height: 80px; margin: 0; }
 /* live strip rows: the title takes the room */
 .livebox .lrow { grid-template-columns: minmax(0, 1fr) auto auto; }
 .livebox .lrow .say, .livebox .lrow .now { grid-column: 1 / -1; }
+
+/* the agent log never runs off the side: long lines, code and tables wrap or scroll inside themselves */
+.al { grid-template-columns: 58px minmax(0, 1fr); }
+.al > * { min-width: 0; }
+.al.text .md { overflow-wrap: anywhere; }
+.al.text .md pre { max-width: 100%; overflow-x: auto; white-space: pre-wrap; word-break: break-word; }
+.al.text .md code { overflow-wrap: anywhere; white-space: pre-wrap; }
+.al.text .md table { display: block; max-width: 100%; overflow-x: auto; }
+.al.text .md h1, .al.text .md h2, .al.text .md h3, .al.text .md h4 { font-size: 13px; overflow-wrap: anywhere; }
+.aglog { min-width: 0; overflow-x: hidden; }
+.feed .mk.sub { color: #a9b4c4; }

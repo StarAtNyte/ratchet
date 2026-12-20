@@ -299,6 +299,22 @@ test('writing to a stopped chat with unfinished tickets resumes them instead of 
   assert.equal(run.org.cycle, 1);
 });
 
+test('a question to a stopped chat is answered and does not restart the work', async () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)), 90000);
+  org.swarm.stop(run.id);
+  await until(() => run.status === 'stopped' && ![...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)));
+  const n = run.org.chat.length;
+  assert.deepEqual(org.say(run.id, 'whats the status?'), { triage: true });
+  await until(() => run.org.chat.length >= n + 2 && !run.org.triaging);
+  assert.equal(run.status, 'stopped', 'still stopped');
+  assert.match(run.org.chat.at(-1).text, /accepted/);
+  assert.ok(org.resumable(run), 'the work is still there to continue');
+  assert.deepEqual(org.say(run.id, 'continue'), { resumed: true });
+  org.swarm.stop(run.id);
+});
+
 test('a message while the team works gets the director\'s reply even when every slot is busy', async () => {
   const { org, swarm } = setup();
   swarm.settings.slots = 1;

@@ -198,6 +198,10 @@ async function mockOrg(role, prompt, step) {
     await step('text', 'Checking the board.');
     return json({ reply: 'Noted. The team is mid-way: tickets in review are being checked by another model family. Your instruction now goes to every agent that starts from here.', stop: false });
   }
+  if (role === 'org-triage') {
+    const said = /\nUser: ([^\n]*)/.exec(prompt)?.[1] ?? '';
+    return json({ reply: /\?|status|how/i.test(said) ? '13 of 28 tickets are accepted; two are unfinished and will continue when you say so.' : 'On it.', action: /\?|status|how/i.test(said) ? 'answer' : /new|also|instead/i.test(said) ? 'new_work' : 'continue' });
+  }
   if (role === 'org-report') {
     await step('text', 'Writing the report.', 900);
     return { ok: true, text: '## What we established\n\n- The baseline reproduces at **41.2 ms** (T1, accepted).\n- A tiled variant is **1.37x faster** on the same split, independently re-measured (T3, accepted).\n\n## Dead ends\n\n- Micro-benchmark-only speedups were rejected by review: they did not hold end to end.\n\n## Next\n\n- Try the tiled variant at n=2^14.\n\n```json\n{"verdict":"partial","next":["Run the tiled variant at n=2^14"]}\n```' };

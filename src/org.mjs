@@ -136,6 +136,9 @@ class Gate {
   constructor(signal) { this.p = new Promise((r) => { this.resolve = r; signal.addEventListener('abort', () => r({ ok: false, aborted: true }), { once: true }); }); }
 }
 
+/** Messages that only mean "go on": no need to ask the director what they want. */
+const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*$/i;
+
 /** The first sentence of an agent's words, without code or Markdown. */
 function firstSentence(x) {
   const p = String(x ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
@@ -400,14 +403,49 @@ export class Org {
     if (!text) throw new Error('Empty message.');
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
-    if (['interrupted', 'stopped'].includes(run.status) && this.resumable(run)) {
+    if (run.status !== 'running') {
+      // a paused or finished chat: a plain "continue" goes straight on; anything else the director reads first,
+      // so a question is answered instead of restarting the work
       this.chat(run, 'user', text);
+      if (GO_ON.test(text)) return this.carryOn(run, text, 'continue');
+      if (run.org.triaging) return { queued: true };
+      run.org.triaging = true;
+      this.triage(run, text).then((action) => { run.org.triaging = false; if (action !== 'answer') this.carryOn(run, text, action); })
+        .catch((e) => { run.org.triaging = false; this.chat(run, 'director', `I could not read that just now (${e.message}). Say "continue" to carry on with the work.`, { error: true }); });
+      return { triage: true };
+    }
+    this.chat(run, 'user', text);
+    if (run.org.gate) { run.org.gate.resolve({ ok: false, note: text }); return { revision: true }; }
+    run.followups.push(text);
+    this.emit({ kind: 'run.instruction', runId: run.id, text });
+    this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
+    return { replied: true };
+  }
+
+  /** The director reads a message to a chat that is not running: answer it, continue the unfinished work, or start new work. */
+  async triage(run, text) {
+    if (run.abort?.signal.aborted) run.abort = new AbortController();
+    const n = ++run.org.chats;
+    const can = this.resumable(run);
+    const res = await this.call(run, 'director', {
+      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
+      prompt: `[[ROLE:org-triage]]\nYou are the director of an AI organisation. The team is not working right now (the chat is ${run.status}${can ? ', with unfinished work it can pick up' : ''}). The user just wrote to you.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\nUser: ${text}\n\nAnswer briefly and concretely from the state above. Then choose what happens: "answer" if they only asked something or chatted (status, results, explanations); "continue" if they want the unfinished work to go on (as it stands, or with this as an extra instruction); "new_work" if they ask for something the current work does not cover.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","action":"answer|continue|new_work"}\n\`\`\``,
+    });
+    const j = res.ok ? extractJson(res.text) : null;
+    const action = ['answer', 'continue', 'new_work'].includes(j?.action) ? j.action : 'answer';
+    this.chat(run, 'director', j?.reply ?? (res.ok ? res.text : `I could not answer just now (${res.error}). Say "continue" to carry on with the work.`));
+    return action;
+  }
+
+  /** Go on after a message: resume the unfinished tickets, or start another cycle for new work. */
+  carryOn(run, text, action) {
+    if (run.status === 'running') return { running: true };
+    if (action === 'continue' && this.resumable(run)) {
       run.followups.push(text);
       this.resume(run);
       return { resumed: true };
     }
-    if (run.status !== 'running') {
-      this.chat(run, 'user', text);
+    {
       run.abort = new AbortController();
       run.status = 'running';
       run.org.roster = this.currentRoster();
@@ -421,12 +459,6 @@ export class Org {
       this.launch(run);
       return { reopened: true };
     }
-    this.chat(run, 'user', text);
-    if (run.org.gate) { run.org.gate.resolve({ ok: false, note: text }); return { revision: true }; }
-    run.followups.push(text);
-    this.emit({ kind: 'run.instruction', runId: run.id, text });
-    this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
-    return { replied: true };
   }
 
   /** Unfinished tickets of cycles before `upTo` (default: the current one) will not be worked on again: drop them. */
