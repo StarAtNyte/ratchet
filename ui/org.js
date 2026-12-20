@@ -56,7 +56,6 @@ function onEvent(e) {
     case 'org.roster': S.roster = e.roster; if (!S.rosterDirty) S.rosterDraft = structuredClone(e.roster); break;
     case 'run.report': run(e.runId).report = e.markdown; break;
     case 'agent.start': { const r = run(e.runId); r.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent, account: e.account, harness: e.harness, status: e.restored ? 'done' : 'running', logs: [], tools: 0, t: e.t ?? Date.now() }); break; }
-    case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) Object.assign(a, { account: e.account, harness: e.harness }); break; }
     case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text, t: e.t }); if (a.logs.length > 600) a.logs.splice(0, a.logs.length - 600); } break; }
     case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.account = e.account; a.harness = e.harness; a.model = e.model ?? null; a.effort = e.effort ?? null; a.attempt = e.attempt; (a.accounts ??= []).includes(e.account) || a.accounts.push(e.account); } break; }
     case 'agent.usage': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.tokens = (a.tokens ?? 0) + (e.tokens ?? 0); a.cost = (a.cost ?? 0) + (e.cost ?? 0); } break; }
@@ -524,18 +523,58 @@ function stepsBlock(r, msgs, gkey) {
 }
 /** When an agent last did something you can see: a command, a message, a log line. */
 const lastAt = (a) => a.logs.at(-1)?.t ?? a.t;
+/** The first sentence of what an agent last said about its work, in its own words. */
+function saying(a) {
+  const t = a.logs.filter((l) => l.k === 'text').at(-1)?.x;
+  if (!t) return null;
+  const plain = String(t).replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
+  if (!plain || /^[{[]/.test(plain)) return null;
+  const m = /^(.{20,220}?[.!?])(\s|$)/.exec(plain);
+  return m ? m[1] : plain.slice(0, 200);
+}
+/** What an agent is doing, said plainly: its role's verb and its subject, or its own latest words. */
+function doing(r, a) {
+  const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
+  const role = ROLE_LABEL[a.role] ?? a.role;
+  if (/\.r\d+$/.test(a.id)) return { who: 'Reviewer', what: `checking ${t ? `“${t.title}”` : a.title ?? ''} against its criteria` };
+  if (/^lead\./.test(a.id)) return { who: 'Lead', what: /review/i.test(a.title ?? '') ? `reviewing where ${a.title?.replace(/^Review\s*/i, '') ?? 'the workstream'} stands` : `writing tickets for ${a.title ?? 'the workstream'}` };
+  if (/^plan/.test(a.id)) return { who: 'Director', what: 'planning the workstreams' };
+  if (/^report/.test(a.id)) return { who: 'Director', what: 'writing the report' };
+  if (/^(chat|desk)/.test(a.id)) return { who: 'Director', what: 'answering you' };
+  return { who: role, what: t ? t.title : a.title ?? '' };
+}
 function liveBlock(r) {
   const running = [...r.agents.values()].filter((a) => a.status === 'running');
   const box = h('div', 'livebox');
-  box.append(h('div', 'lhead', `<span class="spin"></span><span class="shimmer">${esc(r.phaseText ?? (running.length ? 'Working' : 'Thinking'))}</span>${running.length ? `<span class="n">${running.length} agent${running.length === 1 ? '' : 's'} working</span>` : ''}`));
-  for (const a of running.slice(0, 8)) {
-    const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
+  const waiting = running.filter((a) => !a.account).length;
+  box.append(h('div', 'lhead', `<span class="spin"></span><span class="shimmer">${esc(r.phaseText ?? (running.length ? 'Working' : 'Thinking'))}</span>${running.length ? `<span class="n">${running.length - waiting} working${waiting ? ` · ${waiting} waiting for an account` : ''}</span>` : ''}`));
+  // grouped by workstream, each with its progress, so you can see which line of work is moving
+  const groups = new Map();
+  for (const a of running) {
     const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
-    const row = h('button', 'lrow', `<span class="w"><b>${esc(ROLE_LABEL[a.role] ?? a.role)}</b>${t ? ` on ${esc(t.title)}` : a.title ? ` · ${esc(a.title)}` : ''}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm"><i class="act" data-act="${lastAt(a)}"></i><span data-since="${a.t}">${dur(Date.now() - a.t)}</span></span><span class="now">${pill(last ?? 'starting…')}</span>`);
-    row.type = 'button'; row.title = 'Open its live log'; row.onclick = () => openAgent(a.id);
-    box.append(row);
+    const sid = t?.stream ?? (/^lead\.(S\d+)/.exec(a.id)?.[1]) ?? '';
+    if (!groups.has(sid)) groups.set(sid, []);
+    groups.get(sid).push(a);
   }
-  if (running.length > 8) box.append(h('div', 'note', `and ${running.length - 8} more`));
+  let shown = 0;
+  for (const [sid, list] of [...groups.entries()].sort((x, y) => (x[0] ? 1 : 0) - (y[0] ? 1 : 0) || x[0].localeCompare(y[0], undefined, { numeric: true }))) {
+    const s = sid ? r.streams.get(sid) : null;
+    if (s) {
+      const ts = [...r.tickets.values()].filter((t) => t.stream === sid);
+      const n = (st) => ts.filter((t) => st.includes(t.status)).length;
+      box.append(h('div', 'lgroup', `<span class="t">${esc(s.title)}</span><span class="n">${n(['accepted'])}/${ts.length} accepted${n(['review']) ? ` · ${n(['review'])} in review` : ''}${n(['rework']) ? ` · ${n(['rework'])} being redone` : ''}</span>`));
+    }
+    for (const a of list) {
+      if (shown++ >= 14) continue;
+      const d = doing(r, a);
+      const said = saying(a);
+      const cmd = a.logs.filter((l) => l.k === 'tool').at(-1)?.x;
+      const row = h('button', 'lrow', `<span class="w"><b>${esc(d.who)}</b> ${esc(d.what)}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm"><i class="act" data-act="${lastAt(a)}"></i><span data-since="${a.t}">${dur(Date.now() - a.t)}</span></span><span class="say">${said ? esc(said) : a.account ? '<span class="dim">starting…</span>' : '<span class="dim">waiting for a free account</span>'}</span>${cmd ? `<span class="now">${pill(cmd)}</span>` : ''}`);
+      row.type = 'button'; row.title = 'Open its live log'; row.onclick = () => openAgent(a.id);
+      box.append(row);
+    }
+  }
+  if (shown > 14) box.append(h('div', 'note', `and ${shown - 14} more: the sidebar lists every agent`));
   return box;
 }
 const SUGGEST = ['Find and fix the failing tests', 'Review this codebase and list the riskiest parts', 'Research how to make this faster, then do it', 'Write a test suite for the core module'];

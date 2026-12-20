@@ -343,6 +343,7 @@ export class Org {
       run.org.roster = this.currentRoster();
       run.org.goal = `${run.org.goal}\n\nFollow-up from the user: ${text}`;
       run.org.extraCycle = true;
+      run.spawned = 0;
       this.supersede(run, run.org.cycle + 1);
       // a chat that stopped on its budget continues with the same budget again on top of what it spent
       if (run.costBudget && (run.usage?.cost ?? 0) >= run.costBudget) run.costBudget = +((run.usage?.cost ?? 0) + (run.costBudget0 ?? run.costBudget)).toFixed(2);
@@ -383,6 +384,7 @@ export class Org {
     run.status = 'running';
     run.org.roster = this.currentRoster();
     run.org.resume = true;
+    run.spawned = 0; // a resumed chat gets a fresh allowance of agents
     this.supersede(run);
     this.emit({ kind: 'org.reopen', runId: run.id, resumed: true });
     this.chat(run, 'director', 'Picking up where we stopped: accepted work stays, unfinished tickets continue.', { note: true });
@@ -679,17 +681,23 @@ export class Org {
     }
   }
 
-  /** Whether tickets in this run get their own git worktree (a git workspace, unless turned off with worktrees: false). */
+  /** Whether tickets get their own copy of the workspace (any folder, while git is installed; worktrees: false turns it off). */
   trees(run) {
     if (this.settings.worktrees === false || this.settings.mock && !this.settings.mockWorktrees) return false;
-    run.org.git ??= wt.isRepo(this.settings.dir);
-    return run.org.git;
+    return !!this.repo();
+  }
+
+  /** The git store behind the copies: the workspace's own repository, or a private shadow store for a plain folder. */
+  repo() {
+    const dir = this.settings.dir;
+    if (this._repo?.key !== dir) { let r = null; try { r = wt.repoFor(dir); } catch { r = null; } this._repo = { key: dir, r }; }
+    return this._repo.r;
   }
 
   /** Work a ticket in its own worktree when the workspace is a git repo; merge it on acceptance, discard it otherwise. */
   async ticket(run, s, t, note = '') {
     if (!this.trees(run)) return this.work(run, s, t, note);
-    const repo = this.settings.dir;
+    const repo = this.repo();
     if (!t.tree || !existsSync(t.tree.path)) {
       try { t.tree = wt.open(repo, `${run.id}-${t.id}`); this.setTicket(run, t); } catch (e) { t.tree = null; this.chat(run, 'director', `Could not make a worktree for ${t.id} (${clip(e.message, 200)}); it works in the workspace itself.`, { note: true }); return this.work(run, s, t, note); }
     }
@@ -699,10 +707,10 @@ export class Org {
   /** Bring an accepted ticket's changes into the workspace, or throw a finished ticket's worktree away. */
   async settle(run, s, t) {
     const tree = t.tree; if (!tree || !TERMINAL.has(t.status)) return;
-    const repo = this.settings.dir;
+    const repo = this.repo(); if (!repo) return;
     if (t.status !== 'accepted') return; // kept until the chat ends, in case you accept it after all
     let m;
-    try { m = await wt.merge(repo, tree.path, tree.base); } catch (e) { m = { ok: false, conflict: e.message }; }
+    try { m = await wt.merge(repo, tree); } catch (e) { m = { ok: false, conflict: e.message }; }
     if (m.ok) {
       wt.close(repo, tree.path); t.tree = null;
       this.setTicket(run, t, { merged: m.files ?? [] });
@@ -726,7 +734,7 @@ export class Org {
     if (run.status === 'interrupted' || !run.org) return;
     for (const t of run.org.tickets.values()) {
       if (!t.tree || t.status === 'accepted' || (!TERMINAL.has(t.status) && run.status === 'running')) continue;
-      wt.close(this.settings.dir, t.tree.path); t.tree = null; this.setTicket(run, t);
+      const repo = this.repo(); if (repo) wt.close(repo, t.tree.path); t.tree = null; this.setTicket(run, t);
     }
   }
 
@@ -751,11 +759,11 @@ export class Org {
         // cheap first, stronger only where review found problems: effort climbs one level per rework
         efforts: { claude: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.claude), codex: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.codex) },
         models: n > 1 && n === maxAttempts && !O.roster.roles[t.role].models?.claude ? { claude: 'opus' } : {},
-        handoverExtra: () => (t.tree ? `\nFiles changed so far in this ticket's worktree: ${wt.changedFiles(t.tree.path, t.tree.base).join(', ') || 'none'}\nNotes so far: ${changesText(t.tree.path, [], dir).trim()}` : changesText(this.settings.dir, t.files, dir)),
+        handoverExtra: () => (t.tree ? `\nFiles changed so far in this ticket's worktree: ${wt.changedFiles(t.tree).join(', ') || 'none'}\nNotes so far: ${changesText(t.tree.path, [], dir).trim()}` : changesText(this.settings.dir, t.files, dir)),
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};

@@ -1,5 +1,6 @@
 import { join, isAbsolute, resolve, dirname } from 'node:path';
 import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { runCli } from './harness.mjs';
 import { runMock } from './mock.mjs';
 import { listModels } from './models.mjs';
@@ -27,9 +28,29 @@ export function extractJson(text) {
 }
 
 
+/** Models a provider rejected for an account, kept for a week so a restart does not try them all again. */
+const BAD_FILE = () => join(process.env.RATCHET_HOME ?? join(homedir(), '.ratchet'), 'bad-models.json');
+export function saveBadModels(pool) {
+  try {
+    const out = {};
+    for (const a of pool.list()) if (a.badModels?.size) out[a.id] = { models: [...a.badModels], t: a.badModelsT ?? Date.now() };
+    writeFileSync(BAD_FILE(), JSON.stringify(out, null, 1));
+  } catch { /* best effort */ }
+}
+export function loadBadModels(pool) {
+  try {
+    const saved = JSON.parse(readFileSync(BAD_FILE(), 'utf8'));
+    for (const a of pool.list()) {
+      const e = saved[a.id];
+      if (e && Date.now() - (e.t ?? 0) < 7 * 86400_000) { a.badModels = new Set(e.models); a.badModelsT = e.t; }
+    }
+  } catch { /* none yet */ }
+}
+
 export class Swarm {
   constructor({ pool, emit, settings }) {
     this.pool = pool;
+    if (!settings.mock) loadBadModels(pool);
     this.emitRaw = emit;
     // every run event is also appended to the run's events.jsonl so a restart can show and resume it
     this.emit = (ev) => {
@@ -118,7 +139,7 @@ export class Swarm {
     const id = spec.id;
     const rec = { id, role: spec.role, title: spec.title, parent: spec.parent ?? null, harness: null, account: null };
     // run budget: a hard ceiling on agents per run keeps runaway fan-out from draining every account
-    const budget = this.settings.runAgentBudget ?? 80;
+    const budget = this.settings.runAgentBudget ?? 300;
     run.spawned = (run.spawned ?? 0) + 1;
     if (budget && run.spawned > budget && !run.cache.get(id)) {
       run.agents.set(id, rec);
@@ -172,13 +193,15 @@ export class Swarm {
       rec.kick = () => { rec.kicked = true; stall.abort(); }; // "hand over" from the page: same path as a stall
       let lastAct = Date.now();
       const trail = [];
-      const watch = stallMin > 0 ? setInterval(() => { if (Date.now() - lastAct > stallMin * 60000) stall.abort(); }, Math.min(30000, stallMin * 15000)) : null;
+      // a command that is still running (a long test, a training job, a sleep waiting on a remote one) is not a stall
+      const busy = new Set();
+      const watch = stallMin > 0 ? setInterval(() => { if (!busy.size && Date.now() - lastAct > stallMin * 60000) stall.abort(); }, Math.min(30000, stallMin * 15000)) : null;
       let res;
       try {
         res = await runner({
           harness: acct.harness, account: { ...acct, model: model.id, ...(effort ? { effort } : {}) }, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
           prompt: handover ? `${spec.prompt}${handover}` : spec.prompt, mode: this.settings.mode, addDirs: spec.addDirs ?? [], signal: AbortSignal.any([run.abort.signal, timer, stall.signal]),
-          onLog: (l) => { lastAct = Date.now(); if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
+          onLog: (l) => { lastAct = Date.now(); if (l.kind === 'busy') { if (l.on) busy.add(l.id ?? 'x'); else busy.delete(l.id ?? 'x'); return; } if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
         });
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
       finally { if (watch) clearInterval(watch); }
@@ -207,10 +230,10 @@ export class Swarm {
       }
       if (MODEL_RE.test(err) && !res.limited) {
         // the provider rejected the model for this account: remember it, retry the same account on another model
-        (acct.badModels ??= new Set()).add(model.id ?? '');
+        (acct.badModels ??= new Set()).add(model.id ?? ''); acct.badModelsT ??= Date.now();
         this.pool.publish(acct);
         log('err', `${acct.id} cannot use model ${model.id ?? '(its configured default)'}; retrying with another model`);
-        this.notice(run, `model|${acct.id}`, `${acct.id} rejected the model ${model.id ?? 'set in its own config'} (${err.slice(0, 120)}). Ratchet now uses another model on that account; pick one in the Team editor or fix the harness's config to choose it yourself.`);
+        if (!this.settings.mock) saveBadModels(this.pool);
         avoid = null;
         continue;
       }

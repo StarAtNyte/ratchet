@@ -29,14 +29,15 @@ test('an agent that stops partway hands its work to the next one', async () => {
   assert.ok(h && h.steps === 2, 'the two steps it took are handed over');
 });
 
-test('a model the provider rejects is remembered and another one is used, with one notice', async () => {
+test('a model the provider rejects is remembered and another one is used, said in the agent log, not the chat', async () => {
   const { swarm, run, events, pool } = setup();
   const res = await job(swarm, run, 'm1', 'model', { pref: 'codex', allow: pool.list().filter((a) => a.harness === 'codex').slice(0, 1).map((a) => a.id) });
   assert.equal(res.ok, true);
   assert.match(res.text, /model gpt-6\.3-astra/);
   const acct = pool.list().find((a) => a.harness === 'codex');
   assert.ok(acct.badModels?.has(''), 'the default model is marked rejected for that account');
-  assert.equal(events.filter((e) => e.kind === 'notice').length, 1);
+  assert.equal(events.filter((e) => e.kind === 'notice').length, 0);
+  assert.ok(events.some((e) => e.kind === 'agent.log' && /cannot use model/.test(e.text ?? '')));
 });
 
 test('a stalled agent is stopped by the watchdog and the task moves on', async () => {

@@ -82,9 +82,61 @@ function summarise(windows, blocked) {
 
 const short = (s, n = 200) => (s.length > n ? `${s.slice(0, n)}…` : s);
 
-function toolLine(name, input) {
-  const v = input?.command ?? input?.file_path ?? input?.path ?? input?.pattern ?? input?.query ?? input?.url ?? input?.description ?? '';
-  return `${name} ${short(String(v).replace(/\s+/g, ' '), 140)}`;
+/** Paths inside the workspace, relative to it. */
+const relPath = (p, cwd) => (cwd && String(p).startsWith(`${cwd}/`) ? String(p).slice(cwd.length + 1) : String(p));
+
+/**
+ * A shell command as you would have typed it: no `/bin/bash -lc "…"` wrapper, no leading `cd <workspace> &&`,
+ * workspace paths relative. Kept whole (up to 2000 characters) so the agent panel can show all of it.
+ */
+export function tidyCmd(cmd, cwd) {
+  let c = String(cmd ?? '').trim();
+  const w = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-l?c\s+([\s\S]+)$/.exec(c);
+  if (w) {
+    let inner = w[1].trim();
+    if (inner.startsWith('"') && inner.endsWith('"')) inner = inner.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+    else if (inner.startsWith("'") && inner.endsWith("'")) inner = inner.slice(1, -1).replace(/'\\''/g, "'");
+    c = inner;
+  }
+  if (cwd) {
+    const esc = cwd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    c = c.replace(new RegExp(`^cd\\s+["']?${esc}["']?\\s*(?:&&|;)\\s*`), '');
+    c = c.split(`${cwd}/`).join('').split(cwd).join('.');
+  }
+  return short(c, 2000);
+}
+
+/** A tool call in a few words: what it did, to what. */
+export function toolLine(name, input, cwd) {
+  const i = input ?? {};
+  const n = String(name);
+  if (n === 'Bash') return tidyCmd(i.command, cwd);
+  if (['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(n)) return `${n} ${relPath(i.file_path ?? i.notebook_path ?? i.path ?? '', cwd)}`;
+  if (n === 'Grep') return `Grep ${JSON.stringify(i.pattern ?? '')}${i.path ? ` in ${relPath(i.path, cwd)}` : ''}`;
+  if (n === 'Glob') return `Glob ${i.pattern ?? ''}`;
+  if (n === 'WebFetch') return `Fetch ${i.url ?? ''}`;
+  if (n === 'WebSearch') return `Search ${JSON.stringify(i.query ?? '')}`;
+  if (n === 'Task' || n === 'Agent') return `Subagent: ${i.description ?? i.prompt ?? ''}`;
+  if (n === 'TodoWrite') return `Plan: ${(i.todos ?? []).map((t) => `${t.status === 'completed' ? '✓' : '·'} ${t.content}`).join(' ')}`;
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(n);
+  const v = i.command ?? i.file_path ?? i.path ?? i.pattern ?? i.query ?? i.url ?? i.description ?? '';
+  return short(`${mcp ? `${mcp[1].replace(/[-_]/g, ' ')}: ${mcp[2].replace(/_/g, ' ')}` : n} ${relPath(String(v).replace(/\s+/g, ' '), cwd)}`.trim(), 600);
+}
+
+/**
+ * Plain-text output arrives a line at a time; the log wants paragraphs. Lines are gathered until a blank line,
+ * the end of a fenced block, or a second of quiet, and each paragraph is one entry (a code block stays whole).
+ */
+function paragraphs(onPara) {
+  let buf = []; let fence = false; let timer = null;
+  const flush = () => { clearTimeout(timer); timer = null; const t = buf.join('\n').trim(); buf = []; if (t) onPara(t); };
+  const line = (l) => {
+    if (/^\s*```/.test(l)) { fence = !fence; buf.push(l); if (!fence) flush(); return; }
+    if (!fence && !l.trim()) { flush(); return; }
+    buf.push(l);
+    clearTimeout(timer); timer = setTimeout(flush, 1000);
+  };
+  return { line, flush };
 }
 
 function lineSplitter(onLine) {
@@ -156,9 +208,11 @@ function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, ad
       {
         if (ev.type === 'assistant') {
           for (const b of ev.message?.content ?? []) {
-            if (b.type === 'text' && b.text?.trim()) { lastText = b.text; onLog({ kind: 'text', text: short(b.text, 400) }); }
-            else if (b.type === 'tool_use') onLog({ kind: 'tool', text: toolLine(b.name, b.input) });
+            if (b.type === 'text' && b.text?.trim()) { lastText = b.text; onLog({ kind: 'text', text: short(b.text.trim(), 4000) }); }
+            else if (b.type === 'tool_use') { onLog({ kind: 'tool', text: toolLine(b.name, b.input, cwd) }); onLog({ kind: 'busy', on: true, id: b.id }); }
           }
+        } else if (ev.type === 'user') {
+          for (const b of ev.message?.content ?? []) if (b?.type === 'tool_result') onLog({ kind: 'busy', on: false, id: b.tool_use_id });
         } else if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
           quota = claudeQuota(ev.rate_limit_info);
         } else if (ev.type === 'result') {
@@ -220,7 +274,9 @@ function runText(name, { env, cwd, prompt, mode, onLog, signal, bin, model }) {
     let out = ''; let err = '';
     p.on('error', (e) => resolve({ ok: false, text: '', error: `spawn ${def.cmd}: ${e.message}`, limited: false }));
     p.stdout.setEncoding('utf8');
-    p.stdout.on('data', lineSplitter((l) => { if (l.trim()) onLog({ kind: 'text', text: short(l, 300) }); }));
+    const para = paragraphs((t) => onLog({ kind: 'text', text: short(t, 4000) }));
+    p.stdout.on('data', lineSplitter(para.line));
+    p.on('close', () => para.flush());
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.setEncoding('utf8');
     p.stderr.on('data', (d) => { err += d; });
@@ -246,11 +302,15 @@ async function runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model, effor
     const { events } = await thread.runStreamed(prompt, { signal });
     for await (const ev of events) {
       const it = ev.item;
+      if (ev.type === 'item.started' && it?.type === 'command_execution') onLog({ kind: 'busy', on: true, id: it.id });
+      if (ev.type === 'item.completed' && it?.type === 'command_execution') onLog({ kind: 'busy', on: false, id: it.id });
       if (ev.type === 'item.completed' && it) {
-        if (it.type === 'agent_message') { final = it.text ?? ''; onLog({ kind: 'text', text: short(final, 400) }); }
-        else if (it.type === 'command_execution') onLog({ kind: 'tool', text: `shell ${short(it.command ?? '', 140)}` });
-        else if (it.type === 'web_search') onLog({ kind: 'tool', text: `web ${short(it.query ?? '', 140)}` });
-        else if (it.type === 'file_change') onLog({ kind: 'tool', text: 'edit files' });
+        if (it.type === 'agent_message') { final = it.text ?? ''; onLog({ kind: 'text', text: short(final.trim(), 4000) }); }
+        else if (it.type === 'command_execution') onLog({ kind: 'tool', text: tidyCmd(it.command, cwd) });
+        else if (it.type === 'web_search') onLog({ kind: 'tool', text: `Search ${JSON.stringify(it.query ?? '')}` });
+        else if (it.type === 'file_change') onLog({ kind: 'tool', text: (it.changes ?? []).map((c) => `${c.kind === 'add' ? 'Write' : c.kind === 'delete' ? 'Delete' : 'Edit'} ${relPath(c.path, cwd)}`).join(', ') || 'Edit files' });
+        else if (it.type === 'mcp_tool_call') onLog({ kind: 'tool', text: `${it.server ?? 'mcp'}: ${it.tool ?? ''}` });
+        else if (it.type === 'todo_list') onLog({ kind: 'tool', text: `Plan: ${(it.items ?? []).map((t) => `${t.completed ? '✓' : '·'} ${t.text}`).join(' ')}` });
       } else if (ev.type === 'turn.completed' && ev.usage) {
         usage = { input_tokens: ev.usage.input_tokens ?? 0, output_tokens: ev.usage.output_tokens ?? 0, cache_read_input_tokens: ev.usage.cached_input_tokens ?? 0 };
       } else if (ev.type === 'turn.failed') { failed = true; errText += `${ev.error?.message ?? 'turn failed'}\n`; }

@@ -839,3 +839,11 @@ textarea.nbedit { min-height: 80px; margin: 0; }
 .act.idle { background: var(--text-3); }
 .act.quiet { background: #d39a5c; }
 @keyframes actpulse { 0% { box-shadow: 0 0 0 0 rgba(120, 200, 140, 0.5); } 100% { box-shadow: 0 0 0 5px rgba(120, 200, 140, 0); } }
+
+/* the live strip: by workstream, each agent in its own words */
+.livebox .lgroup { display: flex; align-items: baseline; gap: 10px; padding: 12px 12px 2px; font-size: 11.5px; color: var(--text-3); }
+.livebox .lgroup .t { color: var(--text-2); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.livebox .lgroup .n { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.lrow .say { grid-column: 2 / -1; font-size: 12.5px; color: var(--text-2); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.lrow .say .dim { color: var(--text-3); }
+.lrow .now { opacity: 0.8; }
