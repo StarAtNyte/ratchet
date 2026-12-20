@@ -155,8 +155,9 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   if (settings.autoResume !== false) setTimeout(() => {
     for (const r of swarm.runs.values()) {
       if (r.kind !== 'org' || r.status !== 'interrupted') continue;
-      const started = (() => { try { return JSON.parse(readFileSync(join(r.root, 'meta.json'), 'utf8')).started ?? 0; } catch { return 0; } })();
-      if (Date.now() - started > 24 * 3600_000) continue;
+      // counted from when it was cut off (its last event), not from when it started: long chats run for days
+      const cut = (() => { try { return statSync(join(r.root, 'events.jsonl')).mtimeMs; } catch { return 0; } })();
+      if (Date.now() - cut > 24 * 3600_000) continue;
       try { if (org.resumable(r)) org.resume(r); } catch { /* left for you to resume */ }
     }
   }, 1500).unref?.();
