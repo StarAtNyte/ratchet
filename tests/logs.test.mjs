@@ -25,3 +25,15 @@ test('plain-text output is logged as paragraphs, and a code block stays one entr
   const texts = logs.filter((l) => l.kind === 'text').map((l) => l.text);
   assert.deepEqual(texts, ['I will plan this.\nIn two lines.', '```json\n{\n  "a": 1,\n\n  "b": 2\n}\n```', 'Done.']);
 });
+
+test('tokens are counted while an agent works, once per message, not only when it ends', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'ratchet-tok-'));
+  const bin = join(d, 'claude');
+  const a = (id, n) => JSON.stringify({ type: 'assistant', message: { id, usage: { input_tokens: n, output_tokens: 10 }, content: [{ type: 'text', text: 'hi' }] } });
+  writeFileSync(bin, `#!/bin/sh\ncat <<'OUT'\n${a('m1', 100)}\n${a('m1', 100)}\n${a('m2', 50)}\n${JSON.stringify({ type: 'result', result: 'done', usage: { input_tokens: 150, output_tokens: 20 } })}\nOUT\n`);
+  chmodSync(bin, 0o755);
+  const logs = [];
+  const res = await runCli({ harness: 'claude', account: { bin }, env: {}, cwd: d, prompt: 'x', mode: 'yolo', onLog: (l) => logs.push(l) });
+  assert.ok(res.ok);
+  assert.deepEqual(logs.filter((l) => l.kind === 'tokens').map((l) => l.n), [110, 60]);
+});

@@ -58,10 +58,10 @@ function onEvent(e) {
     case 'agent.start': { const r = run(e.runId); r.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent, account: e.account, harness: e.harness, status: e.restored ? 'done' : 'running', logs: [], tools: 0, t: e.t ?? Date.now() }); break; }
     case 'agent.log': { const a = run(e.runId).agents.get(e.agentId); if (a) { if (e.logKind === 'tool') a.tools++; a.logs.push({ k: e.logKind, x: e.text, t: e.t }); if (a.logs.length > 600) a.logs.splice(0, a.logs.length - 600); } break; }
     case 'agent.assign': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.account = e.account; a.harness = e.harness; a.model = e.model ?? null; a.effort = e.effort ?? null; a.attempt = e.attempt; (a.accounts ??= []).includes(e.account) || a.accounts.push(e.account); } break; }
-    case 'agent.usage': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.tokens = (a.tokens ?? 0) + (e.tokens ?? 0); a.cost = (a.cost ?? 0) + (e.cost ?? 0); } break; }
+    case 'agent.usage': { const r = run(e.runId); const a = r.agents.get(e.agentId); if (a) { a.tokens = (a.tokens ?? 0) + (e.tokens ?? 0); a.cost = (a.cost ?? 0) + (e.cost ?? 0); a.live = 0; } if (e.runTokens != null) r.usage = { tokens: e.runTokens, cost: e.runCost }; break; }
+    case 'agent.live': { const a = run(e.runId).agents.get(e.agentId); if (a) a.live = e.tokens; break; }
     case 'agent.handover': { const a = run(e.runId).agents.get(e.agentId); if (a) a.handovers = (a.handovers ?? 0) + 1; break; }
     case 'agent.end': { const a = run(e.runId).agents.get(e.agentId); if (a) { a.status = e.ok ? 'done' : 'failed'; a.error = e.error; a.t1 = e.t ?? Date.now(); } break; }
-    case 'agent.usage': { const r = run(e.runId); r.usage = { tokens: e.runTokens, cost: e.runCost }; break; }
     case 'account': S.accounts.set(e.account.id, e.account); if (S.dialog?.kind === 'harness') S.dialog.render(); if (S.pop?.el.classList.contains('usagepop')) S.pop.render(); break;
     case 'settings': {
       const moved = S.settings.dir !== e.settings.dir;
@@ -181,7 +181,7 @@ function render() {
   $('#wsBtn').innerHTML = `<span class="ic">${IC.grid}</span><span class="nm">${esc(ws?.name ?? base(S.settings.dir) ?? '')}</span><span class="cv">${IC.down}</span>`;
   $('#wsBtn').title = `${S.settings.dir ?? ''} · switch workspace`;
   const m = $('#meters');
-  m.innerHTML = r ? `<div><dt>Agents</dt><dd>${[...r.agents.values()].filter((a) => a.status === 'running').length} live / ${r.agents.size}</dd></div><div><dt>Tokens</dt><dd>${fmtTok(r.usage.tokens)}</dd></div><div><dt>Cost</dt><dd>$${(r.usage.cost ?? 0).toFixed(2)}</dd></div>` : '';
+  m.innerHTML = r ? `<div><dt>Agents</dt><dd>${[...r.agents.values()].filter((a) => a.status === 'running').length} live / ${r.agents.size}</dd></div><div><dt>Tokens</dt><dd>${fmtTok((r.usage.tokens ?? 0) + [...r.agents.values()].reduce((n, a) => n + (a.status === 'running' ? a.live ?? 0 : 0), 0))}</dd></div><div><dt>Cost</dt><dd>$${(r.usage.cost ?? 0).toFixed(2)}</dd></div>` : '';
   for (const b of document.querySelectorAll('[data-open]')) b.setAttribute('aria-pressed', String(S.panel && S.tab === b.dataset.open));
   renderChatTree(); renderRunbar(); renderThread(); renderComposer();
   if (S.panel) { renderTabs(); renderPanel(); }
@@ -860,7 +860,7 @@ function panelAgent(p) {
     ['Model', `${esc(a.model ?? 'its default')}${a.effort ? ` <small>effort ${esc(a.effort)}</small>` : ''}`],
     ['Time', `${dur((a.t1 ?? Date.now()) - a.t)}${live ? ' <small>running</small>' : ''}`],
     ['Commands', String(a.tools ?? 0)],
-    ['Tokens', a.tokens ? `${fmtTok(a.tokens)}${a.cost ? ` <small>$${a.cost.toFixed(2)}</small>` : ''}` : '—'],
+    ['Tokens', a.tokens || a.live ? `${fmtTok((a.tokens ?? 0) + (a.status === 'running' ? a.live ?? 0 : 0))}${a.status === 'running' && a.live ? ' <small>so far</small>' : ''}${a.cost ? ` <small>$${a.cost.toFixed(2)}</small>` : ''}` : '—'],
   ];
   if (a.accounts?.length > 1 || a.handovers) facts.push(['Hand-overs', `${a.handovers ?? 0} <small>${esc((a.accounts ?? []).join(' → '))}</small>`]);
   head.append(h('div', 'agfacts', facts.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')));

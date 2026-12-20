@@ -342,8 +342,19 @@ export class Org {
       try {
         if (run.abort.signal.aborted || run.status !== 'running') return;
         const now = Date.now();
-        const live = [...run.agents.values()].filter((a) => a.running && a.account);
-        if (!live.length) return;
+        const all = [...run.agents.values()].filter((a) => a.running);
+        const live = all.filter((a) => a.account);
+        const queued = all.filter((a) => !a.account && now - (a.t0 ?? now) > 10 * 60000);
+        // nobody can work: every account is busy or out of quota, or nothing is running at all; say so once per stretch
+        if (!live.length) {
+          const idleFor = now - Math.max(last, ...all.map((a) => a.t0 ?? 0));
+          if (now - last >= every && (queued.length || (!all.length && idleFor > 5 * 60000))) {
+            last = now;
+            const out = this.swarm.pool.list().filter((x) => x.limitedUntil && x.limitedUntil > now).map((x) => `${x.id} until ${new Date(x.limitedUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`);
+            this.chat(run, 'director', queued.length ? `Check-in: ${queued.length} agent${queued.length === 1 ? ' is' : 's are'} waiting for a free account.${out.length ? ` Out of quota: ${out.join(', ')}.` : ' Every account allowed for these roles is busy.'} Add an account or widen the roles in Team to unblock them.` : 'Check-in: nothing has been running for a while; the team is between steps.', { note: true, checkin: true });
+          }
+          return;
+        }
         // an agent that has done nothing but wait on something outside for half an hour is handed on, once
         const waitMax = (this.settings.waitMaxMin ?? 30) * 60000;
         for (const a of live) {
@@ -367,7 +378,7 @@ export class Org {
           return `- **${this.agentName(run, a)}** (${a.account.replace(/~$/, '')}, ${mins} min): ${words || 'working, nothing said yet.'}${wait}${quiet}`;
         });
         const waiting = ts.filter((t) => t.status === 'waiting').length;
-        this.chat(run, 'director', `Check-in: ${live.length} working, ${acc}/${ts.length} accepted this cycle${waiting ? `, ${waiting} waiting on others` : ''}.\n${lines.join('\n')}${live.length > 10 ? `\n- and ${live.length - 10} more` : ''}`, { note: true, checkin: true });
+        this.chat(run, 'director', `Check-in: ${live.length} working, ${acc}/${ts.length} accepted this cycle${waiting ? `, ${waiting} waiting on others` : ''}${queued.length ? `, ${queued.length} waiting for a free account` : ''}.\n${lines.join('\n')}${live.length > 10 ? `\n- and ${live.length - 10} more` : ''}`, { note: true, checkin: true });
       } catch { /* a check-in never breaks the run */ }
     };
     return setInterval(tick, Math.min(60000, every / 2));

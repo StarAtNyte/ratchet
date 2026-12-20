@@ -203,14 +203,15 @@ export class Swarm {
       let lastAct = Date.now();
       const trail = [];
       // a command that is still running (a long test, a training job, a sleep waiting on a remote one) is not a stall
-      const busy = new Set();
+      const busy = new Set(); let liveTok = 0; let liveAt = 0;
       const watch = stallMin > 0 ? setInterval(() => { if (!busy.size && Date.now() - lastAct > stallMin * 60000) stall.abort(); }, Math.min(30000, stallMin * 15000)) : null;
       let res;
       try {
         res = await runner({
           harness: acct.harness, account: { ...acct, model: model.id, ...(effort ? { effort } : {}) }, env: this.pool.env(acct), cwd: spec.cwd ?? this.settings.dir,
           prompt: handover ? `${spec.prompt}${handover}` : spec.prompt, mode: this.settings.mode, addDirs: spec.addDirs ?? [], signal: AbortSignal.any([run.abort.signal, timer, stall.signal]),
-          onLog: (l) => { lastAct = Date.now(); if (l.kind === 'busy') { if (l.on) busy.add(l.id ?? 'x'); else busy.delete(l.id ?? 'x'); return; } if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
+          onLog: (l) => { lastAct = Date.now(); if (l.kind === 'busy') { if (l.on) busy.add(l.id ?? 'x'); else busy.delete(l.id ?? 'x'); return; }
+            if (l.kind === 'tokens') { liveTok += l.n ?? 0; if (Date.now() - liveAt > 10000) { liveAt = Date.now(); this.emitRaw({ kind: 'agent.live', runId: run.id, agentId: id, tokens: liveTok }); } return; } if (l.kind === 'tool' || l.kind === 'text') { trail.push(`${l.kind === 'tool' ? '$ ' : ''}${String(l.text).slice(0, 300)}`); if (trail.length > 60) trail.shift(); } log(l.kind, l.text); },
         });
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
       finally { if (watch) clearInterval(watch); }

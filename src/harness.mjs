@@ -193,7 +193,7 @@ function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, ad
     let lastText = '';
     let errText = '';
     let isError = false;
-    let usage = null;
+    let usage = null; let lastMsgId = null;
     let quota = null;
 
     p.on('error', (e) => resolve({ ok: false, text: '', error: `spawn ${cmd}: ${e.message}`, limited: false }));
@@ -207,6 +207,8 @@ function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, ad
       try { ev = JSON.parse(line); } catch { onLog({ kind: 'sys', text: short(line) }); return; }
       {
         if (ev.type === 'assistant') {
+          const u = ev.message?.usage;
+          if (u && ev.message?.id !== lastMsgId) { lastMsgId = ev.message?.id; onLog({ kind: 'tokens', n: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0) }); }
           for (const b of ev.message?.content ?? []) {
             if (b.type === 'text' && b.text?.trim()) { lastText = b.text; onLog({ kind: 'text', text: short(b.text.trim(), 4000) }); }
             else if (b.type === 'tool_use') { onLog({ kind: 'tool', text: toolLine(b.name, b.input, cwd) }); onLog({ kind: 'busy', on: true, id: b.id }); }
