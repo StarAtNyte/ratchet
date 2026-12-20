@@ -519,7 +519,36 @@ function stepsBlock(r, msgs, gkey) {
   const list = h('div', 'slist');
   for (const st of steps) list.append(stepRow(r, st, gkey));
   d.append(list);
-  return d;
+  const wrap = h('div', 'stepsWrap'); wrap.append(d);
+  const feed = milestones(r, msgs);
+  if (feed) wrap.append(feed);
+  return wrap;
+}
+/** What happened, readable without opening anything: verdicts, blockers and lead reviews, each in a line. */
+function milestones(r, msgs) {
+  const first = (x) => { const p = String(x ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim(); const m = /^(.{15,240}?[.!?])(\s|$)/.exec(p); return m ? m[1] : p.slice(0, 240); };
+  const items = [];
+  for (const m of msgs) {
+    const t = m.ticket ? r.tickets.get(m.ticket) : null;
+    const name = t ? `<b>${esc(t.title)}</b> <button type="button" class="cite" data-ticket="${esc(t.id)}">${esc(t.id)}</button>` : '';
+    if (m.kind === 'review' && m.verdict && t) {
+      const v = { accept: ['ok', 'accepted'], revise: ['back', 'sent back'], reject: ['no', 'rejected'] }[m.verdict] ?? ['', m.verdict];
+      items.push({ t: m.t, html: `<span class="mk ${v[0]}">${v[1]}</span>${name}<span class="why">${esc(first(m.text))}</span>` });
+    } else if (m.kind === 'decision' && t) {
+      items.push({ t: m.t, html: `<span class="mk no">${esc(t.status)}</span>${name}<span class="why">${esc(first(m.text))}</span>` });
+    } else if (m.kind === 'review' && /^S\d+$/.test(m.from)) {
+      const s = r.streams.get(m.from);
+      items.push({ t: m.t, html: `<span class="mk lead">lead</span><b>${esc(s?.title ?? m.from)}</b><span class="why">${esc(first(m.text))}</span>` });
+    } else if (m.kind === 'note' && /^Merged /.test(m.text ?? '')) {
+      items.push({ t: m.t, html: `<span class="mk ok">merged</span><span class="why">${esc(first(m.text))}</span>` });
+    }
+  }
+  if (!items.length) return null;
+  const box = h('div', 'feed');
+  const shown = items.slice(-8);
+  if (items.length > shown.length) box.append(h('div', 'more', `${items.length - shown.length} earlier: open the block above`));
+  for (const it of shown) box.append(h('div', 'fi', `<span class="tm">${clock(it.t)}</span>${it.html}`));
+  return box;
 }
 /** When an agent last did something you can see: a command, a message, a log line. */
 const lastAt = (a) => a.logs.at(-1)?.t ?? a.t;
@@ -569,7 +598,11 @@ function liveBlock(r) {
       const d = doing(r, a);
       const said = saying(a);
       const cmd = a.logs.filter((l) => l.k === 'tool').at(-1)?.x;
-      const row = h('button', 'lrow', `<span class="w"><b>${esc(d.who)}</b> ${esc(d.what)}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm"><i class="act" data-act="${lastAt(a)}"></i><span data-since="${a.t}">${dur(Date.now() - a.t)}</span></span><span class="say">${said ? esc(said) : a.account ? '<span class="dim">starting…</span>' : '<span class="dim">waiting for a free account</span>'}</span>${cmd ? `<span class="now">${pill(cmd)}</span>` : ''}`);
+      // an agent whose recent commands are only sleeps is waiting on something outside: say so and for how long
+      const tl = a.logs.filter((l) => l.k === 'tool'); let k = tl.length; while (k > 0 && /^(sleep\b|for i in .*sleep)/.test(String(tl[k - 1].x))) k--;
+      const waitFrom = k < tl.length ? tl[k].t : null;
+      const waitTag = waitFrom && Date.now() - waitFrom > 5 * 60000 ? `<span class="waitj">waiting on an outside job · ${dur(Date.now() - waitFrom)}</span>` : '';
+      const row = h('button', 'lrow', `<span class="w"><b>${esc(d.who)}</b> ${esc(d.what)}</span>${a.account ? `<span class="mono acc">${esc(a.account.replace(/~$/, ''))}</span>` : ''}<span class="tm"><i class="act" data-act="${lastAt(a)}"></i><span data-since="${a.t}">${dur(Date.now() - a.t)}</span></span><span class="say">${waitTag}${said ? esc(said) : a.account ? '<span class="dim">starting…</span>' : '<span class="dim">waiting for a free account</span>'}</span>${cmd ? `<span class="now">${pill(cmd)}</span>` : ''}`);
       row.type = 'button'; row.title = 'Open its live log'; row.onclick = () => openAgent(a.id);
       box.append(row);
     }
@@ -600,13 +633,14 @@ function renderThread() {
   }
   const tickets = r.tickets;
   const col = h('div', 'col-c');
-  const chat = [...r.chat].sort((a, b) => a.t - b.t);
+  // old model-rejection notices (now kept in the agent's own log) and repeated resume lines only break up the story
+  const chat = [...r.chat].sort((a, b) => a.t - b.t).filter((c, i, all) => !(c.note && /rejected the model/.test(c.text ?? '')) && !(c.note && /^Picking up where we stopped/.test(c.text ?? '') && all.slice(i + 1).some((x) => x.from === 'user' || /^Picking up/.test(x.text ?? ''))));
   let mi = 0; const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
   chat.forEach((c, idx) => {
     const group = []; while (mi < msgs.length && msgs[mi].t <= c.t) group.push(msgs[mi++]);
     if (group.length) col.append(stepsBlock(r, group, `${r.id}:${idx}`));
     if (c.from === 'user') { col.append(h('div', 'msg-user', `<div class="bubble">${esc(c.text)}</div>`)); return; }
-    const d = h('div', `msg-dir${c.error ? ' error' : ''}`);
+    const d = h('div', `msg-dir${c.error ? ' error' : ''}${c.checkin ? ' checkin' : ''}`);
     d.innerHTML = `${c.report ? `<div class="who"><span class="tag">Report · cycle ${c.cycle ?? 1}</span><span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span></div>` : ''}<div class="md">${md(c.text, tickets)}</div>`;
     if (c.plan?.length) {
       const p = h('div', 'plan');

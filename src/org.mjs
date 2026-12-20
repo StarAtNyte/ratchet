@@ -136,6 +136,14 @@ class Gate {
   constructor(signal) { this.p = new Promise((r) => { this.resolve = r; signal.addEventListener('abort', () => r({ ok: false, aborted: true }), { once: true }); }); }
 }
 
+/** The first sentence of an agent's words, without code or Markdown. */
+function firstSentence(x) {
+  const p = String(x ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
+  if (!p || /^[{[]/.test(p)) return '';
+  const m = /^(.{15,260}?[.!?])(\s|$)/.exec(p);
+  return m ? m[1] : p.slice(0, 260);
+}
+
 export class Org {
   constructor(swarm) {
     this.swarm = swarm;
@@ -316,10 +324,61 @@ export class Org {
   }
 
   launch(run) {
+    const watch = this.watch(run);
     this.drive(run).catch((e) => {
       this.chat(run, 'director', `The run stopped on an error: ${e.message}`, { error: true });
       this.swarm.end(run, 'failed', e.message);
-    }).finally(() => { this.pause(run); this.sweep(run); });
+    }).finally(() => { clearInterval(watch); this.pause(run); this.sweep(run); });
+  }
+
+  /**
+   * The director watches the team while it works: every few minutes a short check-in in the chat says what each
+   * agent is doing in its own latest words, and an agent stuck waiting on outside capacity is told to move on.
+   */
+  watch(run) {
+    const every = (this.settings.checkinMin ?? 10) * 60000;
+    let last = Date.now(); let lastSig = '';
+    const tick = () => {
+      try {
+        if (run.abort.signal.aborted || run.status !== 'running') return;
+        const now = Date.now();
+        const live = [...run.agents.values()].filter((a) => a.running && a.account);
+        if (!live.length) return;
+        // an agent that has done nothing but wait on something outside for half an hour is handed on, once
+        const waitMax = (this.settings.waitMaxMin ?? 30) * 60000;
+        for (const a of live) {
+          if (a.waitFrom && now - a.waitFrom > waitMax && !a.nudged && a.kick) {
+            a.nudged = true;
+            const mins = Math.round((now - a.waitFrom) / 60000);
+            try { this.swarm.kick(run.id, a.id, `the director stopped it after ${mins} min of only waiting on an outside job; do not wait for it again: carry on with what can run now (a smaller run, the CPU, a subsample) and report what could not run`); } catch { /* finished meanwhile */ }
+            this.chat(run, 'director', `${this.agentName(run, a)} had only been waiting on an outside job for ${mins} min, so I told it to stop waiting and carry on with what can run now.`, { note: true, checkin: true });
+          }
+        }
+        const sig = live.map((a) => `${a.id}:${a.saidAt ?? 0}`).join('|');
+        if (now - last < every || (sig === lastSig && now - last < every * 3)) return;
+        last = now; lastSig = sig;
+        const O = run.org; const ts = [...O.tickets.values()].filter((t) => t.cycle === O.cycle);
+        const acc = ts.filter((t) => t.status === 'accepted').length;
+        const lines = live.slice(0, 10).map((a) => {
+          const mins = Math.max(1, Math.round((now - (a.t0 ?? now)) / 60000));
+          const words = firstSentence(a.said);
+          const wait = a.waitFrom && now - a.waitFrom > 5 * 60000 ? ` Waiting on an outside job for ${Math.round((now - a.waitFrom) / 60000)} min.` : '';
+          const quiet = now - (a.lastAt ?? now) > 10 * 60000 ? ` Quiet for ${Math.round((now - a.lastAt) / 60000)} min.` : '';
+          return `- **${this.agentName(run, a)}** (${a.account.replace(/~$/, '')}, ${mins} min): ${words || 'working, nothing said yet.'}${wait}${quiet}`;
+        });
+        const waiting = ts.filter((t) => t.status === 'waiting').length;
+        this.chat(run, 'director', `Check-in: ${live.length} working, ${acc}/${ts.length} accepted this cycle${waiting ? `, ${waiting} waiting on others` : ''}.\n${lines.join('\n')}${live.length > 10 ? `\n- and ${live.length - 10} more` : ''}`, { note: true, checkin: true });
+      } catch { /* a check-in never breaks the run */ }
+    };
+    return setInterval(tick, Math.min(60000, every / 2));
+  }
+
+  agentName(run, a) {
+    const t = /^T\d+/.test(a.id) ? run.org.tickets.get(a.id.split('.')[0]) : null;
+    if (/\.r\d+$/.test(a.id)) return `Reviewer of ${t?.title ?? a.title}`;
+    if (/^lead\./.test(a.id)) return `Lead: ${a.title}`;
+    if (t) return `${t.role === 'engineer' ? 'Engineer' : 'Researcher'} on ${t.title}`;
+    return a.title ?? a.id;
   }
 
   /** A user message. While running: forwarded to every later agent and answered by the director. After: starts another cycle. */
@@ -763,7 +822,7 @@ export class Org {
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"status":"done|blocked","blocker":""}\n\`\`\``,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};

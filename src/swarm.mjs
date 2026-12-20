@@ -148,8 +148,17 @@ export class Swarm {
     }
     run.agents.set(id, rec);
     this.emit({ kind: 'agent.start', runId: run.id, ...rec, pref: spec.pref, prompt: String(spec.prompt ?? '').slice(0, 6000) });
+    rec.running = true; rec.t0 = Date.now(); rec.lastAt = Date.now();
     const log = (kind, text) => {
       this.emit({ kind: 'agent.log', runId: run.id, agentId: id, logKind: kind, text });
+      // what the director's check-ins read: the latest words, the latest command, and how long it has only been waiting
+      rec.lastAt = Date.now();
+      if (kind === 'text') { rec.said = String(text); rec.saidAt = Date.now(); }
+      if (kind === 'tool') {
+        rec.cmd = String(text);
+        const waiting = /^(sleep\b|for i in .*sleep|while .*sleep)/.test(rec.cmd);
+        if (waiting) rec.waitFrom ??= Date.now(); else rec.waitFrom = null;
+      }
       // isolation: researchers must not read other researchers' raw notes (only verified claims are shared)
       if (kind === 'tool' && (spec.role === 'worker' || spec.role === 'sub')) {
         const m = /findings\/(w\d+(?:\.\d+)?)(?:-work|\.md)/.exec(text);
@@ -206,9 +215,9 @@ export class Swarm {
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
       finally { if (watch) clearInterval(watch); }
       rec.kick = null;
-      if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: rec.kicked ? 'handed over by you' : `stalled: no activity for ${stallMin} min` };
+      if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: rec.kicked ? (rec.kickReason ?? 'handed over by you') : `stalled: no activity for ${stallMin} min` };
       else if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };
-      rec.kicked = false;
+      rec.kicked = false; rec.kickReason = null; rec.waitFrom = null;
       if (res.usage) this.addUsage(run, rec, acct, res.usage);
       if (res.quota) this.pool.setQuota(acct, res.quota);
       if (res.ok) {
@@ -261,10 +270,11 @@ export class Swarm {
   }
 
   /** Stop an agent's current attempt and give its work, with what it did so far, to another account. */
-  kick(runId, agentId) {
+  kick(runId, agentId, reason = null) {
     const run = this.runs.get(runId);
     const rec = run?.agents.get(agentId) ?? run?.agents.get(`${agentId}~`);
     if (!rec?.kick) throw new Error('That agent is not running.');
+    rec.kickReason = reason;
     rec.kick();
   }
 
@@ -326,6 +336,7 @@ export class Swarm {
   }
 
   finish(run, rec, res) {
+    rec.running = false;
     this.emit({ kind: 'agent.end', runId: run.id, agentId: rec.id, ok: res.ok, error: res.error ?? null });
     return res;
   }

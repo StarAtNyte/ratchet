@@ -319,3 +319,18 @@ test('Ratchet shutting down leaves running chats interrupted, not stopped', asyn
   run.abort.abort();
   assert.equal(run.status, 'interrupted');
 });
+
+test('the director checks in while the team works, and moves on an agent that only waits', async () => {
+  const { org, swarm, dir } = setup();
+  swarm.settings.checkinMin = 0.001; swarm.settings.waitMaxMin = 0.0005;
+  org.saveRoster({ limits: { workstreams: 1, tickets: 1, rework: 0, waves: 1, cycles: 1, parallel: 1 } });
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  // a worker that has only been sleeping on an outside job
+  await until(() => [...run.agents.values()].some((a) => a.running && a.account && a.kick));
+  const a = [...run.agents.values()].find((x) => x.running && x.account && x.kick);
+  a.said = 'Waiting for the GPU to free up.'; a.saidAt = Date.now(); a.waitFrom = Date.now() - 60000;
+  await until(() => run.org.chat.some((c) => c.checkin) || run.status !== 'running', 90000);
+  await until(() => run.status !== 'running', 90000);
+  assert.ok(run.org.chat.some((c) => c.checkin), 'a check-in was posted');
+  rmSync(dir, { recursive: true, force: true });
+});

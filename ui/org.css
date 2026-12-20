@@ -847,3 +847,23 @@ textarea.nbedit { min-height: 80px; margin: 0; }
 .lrow .say { grid-column: 2 / -1; font-size: 12.5px; color: var(--text-2); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .lrow .say .dim { color: var(--text-3); }
 .lrow .now { opacity: 0.8; }
+
+/* what happened, readable without expanding */
+.stepsWrap .feed { margin: 4px 0 10px 26px; display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.feed .fi { display: flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--text-2); }
+.feed .fi b { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+.feed .fi .why { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--text-3); }
+.feed .tm { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; flex: none; }
+.feed .mk { flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 5px; background: var(--hover); color: var(--text-2); }
+.feed .mk.ok { color: #7fc796; } .feed .mk.back { color: #d8b56a; } .feed .mk.no { color: #e08484; } .feed .mk.lead { color: #8fb3e6; }
+.feed .more { font-size: 11px; color: var(--text-3); }
+.lrow .waitj { font-size: 11px; color: #d8b56a; margin-right: 8px; }
+
+/* the director's check-ins: a quiet running log */
+.msg-dir.checkin { font-size: 13px; color: var(--text-2); border-left: 2px solid var(--line, #333); padding-left: 12px; }
+.msg-dir.checkin .md p { margin: 0 0 4px; }
+.msg-dir.checkin .md ul { margin: 2px 0; padding-left: 16px; }
+.msg-dir.checkin .md li { margin: 2px 0; }
+/* live strip rows: the title takes the room */
+.livebox .lrow { grid-template-columns: minmax(0, 1fr) auto auto; }
+.livebox .lrow .say, .livebox .lrow .now { grid-column: 1 / -1; }
