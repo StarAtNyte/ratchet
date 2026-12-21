@@ -48,6 +48,7 @@ function onEvent(e) {
     case 'org.start': { const r = run(e.runId); Object.assign(r, { org: true, kind: 'org', goal: e.goal, mode: e.mode, independence: e.independence }); if (!e.restored) loadSpaces(); break; }
     case 'org.reopen': { const r = run(e.runId); r.status = 'running'; break; }
     case 'org.target': run(e.runId).target = e.target; break;
+    case 'org.ledger': run(e.runId).ledger = e.ledger; break;
     case 'agent.where': { const a = run(e.runId).agents.get(e.agentId); if (a) a.where = e.where; break; }
     case 'org.chat': { const r = run(e.runId); r.org = true; r.kind = 'org'; if (!r.chat.some((c) => c.id === e.entry.id && c.t === e.entry.t)) r.chat.push(e.entry); break; }
     case 'org.msg': run(e.runId).msgs.push(e.msg); break;
@@ -400,8 +401,8 @@ function swarmKids(r, k) {
   }
 }
 function leaf(a, label) {
-  const last = a.logs.filter((l) => l.k === 'tool' || l.k === 'text').at(-1)?.x;
-  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n" data-since="${a.status === 'running' ? a.t : ''}">${dur((a.t1 ?? Date.now()) - a.t)}</span>${last ? `<span class="now">${esc(String(last).split('\n')[0].slice(0, 120))}</span>` : ''}`);
+  const last = a.logs.filter((l) => l.k === 'tool' || (l.k === 'text' && prose(l.x))).at(-1); const lastX = last?.k === 'text' ? firstSentence(last.x, 120) : last ? readable(last.x).text : '';
+  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n" data-since="${a.status === 'running' ? a.t : ''}">${dur((a.t1 ?? Date.now()) - a.t)}</span>${lastX ? `<span class="now">${esc(String(lastX).split('\n')[0].slice(0, 120))}</span>` : ''}`);
   b.title = `${a.id} · ${a.title ?? ''} (click for its live log)`;
   b.classList.add('click'); b.onclick = (ev) => { ev.stopPropagation(); openAgent(a.id); };
   return b;
@@ -414,24 +415,80 @@ function openAgent(id) { S.agent = id; S.agentFollow = true; openPanel('agent');
 function renderRunbar() {
   const r = cur(); const bar = $('#runbar');
   bar.hidden = !r;
-  if (!r) return;
+  if (!r) { $('#goal').hidden = true; return; }
   const live = r.status === 'running';
   $('#chatTitle').textContent = (r.title || r.goal || r.task).split('\n')[0];
   $('#chatTitle').ondblclick = () => { const head = [...document.querySelectorAll('#chatTree .chat.on > .nrow')][0]; const c = chatsOf(S.settings.dir).find((x) => x.id === r.id); if (head && c) renameChat(c, head); };
   $('#chatTitle').title = r.goal ?? r.task;
-  $('#phaseDot').className = `dot ${r.approval ? 'waiting' : live ? (r.phase ?? 'running') : r.status}`;
-  $('#phaseText').textContent = r.approval ? 'Waiting for your approval' : live ? (r.phaseText ?? 'Working') : `${r.status[0].toUpperCase()}${r.status.slice(1)}${r.endNote ? ` · ${r.endNote}` : ''}`;
-  $('#phaseText').className = live && !r.approval ? 'shimmer' : '';
-  const ts = [...r.tickets.values()];
-  const c = (st) => ts.filter((t) => st.includes(t.status)).length;
-  const reworks = ts.reduce((n, t) => n + Math.max(0, (t.attempts?.length ?? 0) - 1), 0);
-  const seg = (sts, cls) => { const n = c(sts); return n ? `<i class="${cls}" style="flex:${n}" title="${n} ${cls}"></i>` : ''; };
-  const segs = live
-    ? `${seg(['accepted'], 'accepted')}${seg(['review'], 'review')}${seg(['working'], 'working')}${seg(['rework'], 'rework')}${seg(['rejected', 'failed', 'blocked', 'dropped'], 'rejected')}${seg(['queued', 'waiting', 'paused'], 'queued')}`
-    : `${seg(['accepted'], 'accepted')}${seg(['rejected', 'failed', 'blocked', 'dropped'], 'rejected')}${seg(['queued', 'waiting', 'paused', 'working', 'rework', 'review'], 'queued')}`;
-  $('#progress').innerHTML = ts.length ? `<span class="bar seg" title="accepted · in review · working · sent back · rejected · to do">${segs}</span>${live && c(['review']) ? `<span><b>${c(['review'])}</b> in review</span>` : ''}<span><b>${c(['accepted'])}/${ts.length}</b> accepted</span>${live ? `<span><b>${c(['working', 'rework', 'review'])}</b> in flight</span>` : c(['working', 'rework', 'review', 'paused']) ? `<span><b>${c(['working', 'rework', 'review', 'paused'])}</b> paused</span>` : ''}${reworks ? `<span><b>${reworks}</b> sent back</span>` : ''}${c(['rejected', 'failed', 'blocked']) ? `<span><b>${c(['rejected', 'failed', 'blocked'])}</b> rejected</span>` : ''}` : '';
+  const ms = milestonesOf(r);
+  const needs = openNeeds(r);
+  // while there is nothing to count yet, say what the lead is doing; once there is, the chips say it
+  $('#phaseText').textContent = r.approval ? 'Waiting for your approval' : live && !ms.length ? (r.phaseText ?? 'Working') : !live ? `${r.status[0].toUpperCase()}${r.status.slice(1)}` : '';
+  $('#phaseText').className = `x-phase${live && !ms.length && !r.approval ? ' shimmer' : ''}`;
+  const chips = $('#chips'); chips.innerHTML = '';
+  if (ms.length) {
+    const b = h('button', `x-chip${S.goalOpen ? ' open' : ''}`, `${ms.filter((m) => m.state === 'done').length} of ${ms.length} milestones${XI.chev}`);
+    b.type = 'button'; b.onclick = () => { S.goalOpen = !S.goalOpen; schedule(); };
+    chips.append(b);
+  }
+  if (needs.length) {
+    const b = h('button', 'x-chip warn', `${needs.length} need${needs.length === 1 ? 's' : ''} you`); b.type = 'button';
+    b.onclick = () => document.querySelector('.x-needs:not(.answered)')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    chips.append(b);
+  }
   $('#stopBtn').hidden = !live;
   $('#resumeBtn').hidden = !(['interrupted', 'stopped'].includes(r.status) && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)));
+  renderGoal(r, ms);
+}
+
+/** The lead's milestones toward the goal; before its first ledger, the current workstreams stand in. */
+function milestonesOf(r) {
+  if (r.ledger?.milestones?.length) return r.ledger.milestones;
+  const cyc = Math.max(0, ...[...r.streams.values()].map((s) => s.cycle ?? 0));
+  return [...r.streams.values()].filter((s) => (s.cycle ?? cyc) === cyc).map((s) => {
+    const ts = [...r.tickets.values()].filter((t) => t.stream === s.id);
+    const acc = ts.filter((t) => t.status === 'accepted').length;
+    return { title: s.title, state: s.status === 'complete' ? 'done' : ['failed', 'partial'].includes(s.status) ? 'blocked' : ['active', 'planning', 'reviewing'].includes(s.status) ? 'working' : 'todo', detail: ts.length ? `${acc} of ${ts.length} tasks accepted` : '', why: '' };
+  });
+}
+/** Questions to you that nothing you said has answered yet. */
+function openNeeds(r) {
+  const chat = [...r.chat].sort((a, b) => a.t - b.t);
+  return chat.filter((c, i) => c.needs && !chat.slice(i + 1).some((x) => x.from === 'user'));
+}
+const XI = {
+  chev: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6 8 9.5 11.5 6"/></svg>',
+  check: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>',
+  alert: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5 14 13H2L8 2.5Z"/><path d="M8 6.5v3"/><path d="M8 11.4v.1"/></svg>',
+  loop: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg>',
+  back: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4.5 3 7.5l3 3"/><path d="M3.5 7.5H10a3 3 0 0 1 0 6H8"/></svg>',
+  x: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
+  dot: '<svg class="xi" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.5" fill="currentColor"/></svg>',
+  play: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M5 3.5v9l7-4.5-7-4.5Z"/></svg>',
+  read: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2.5 4.5h4a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 0-1.5-1.5h-4Z"/><path d="M13.5 4.5h-4A1.5 1.5 0 0 0 8 6v6.5A1.5 1.5 0 0 1 9.5 11h4Z"/></svg>',
+  edit: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M10.5 3 13 5.5 6 12.5H3.5V10Z"/></svg>',
+  run: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5 3 10.5"/><path d="M7.5 11h5"/></svg>',
+  clock: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg>',
+  hand: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h8"/><path d="M8.5 5 11.5 8 8.5 11"/><path d="M13.5 3.5v9"/></svg>',
+  say: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M3 4.5h10v6H7l-3 2.5v-2.5H3Z"/></svg>',
+  cloud: '<svg class="xi" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4.5 12.5a3 3 0 0 1-.3-6 4 4 0 0 1 7.6-1 2.75 2.75 0 0 1 .2 7Z"/></svg>',
+};
+function renderGoal(r, ms) {
+  const g = $('#goal');
+  g.hidden = !S.goalOpen || !ms.length;
+  if (g.hidden) return;
+  const L = r.ledger;
+  const icon = { done: XI.check, working: XI.loop, blocked: XI.alert, todo: XI.dot };
+  const label = (m) => (m.state === 'done' ? 'Done' : m.state === 'blocked' ? 'Blocked' : m.state === 'working' ? 'Working' : 'Not started');
+  const tg = r.target;
+  const list = (k, title) => (L?.[k]?.length ? `<section><h6>${title}</h6><ul>${L[k].map((x) => `<li>${esc(x)}</li>`).join('')}</ul></section>` : '');
+  const ledger = L ? `${list('known', 'What we know')}${list('ruledOut', 'Ruled out')}${list('open', 'Still open')}` : '';
+  g.innerHTML = `<div class="x-goalin">${ms.map((m) => `<div class="x-ms ${m.state}"><span class="x-g">${icon[m.state] ?? XI.dot}</span><div class="x-tx"><div class="x-mt"><span>${esc(m.title)}</span><span class="x-st">${label(m)}</span></div>${m.detail ? `<div class="x-md">${esc(m.detail)}</div>` : ''}${m.why ? `<div class="x-why">Lead: ${esc(m.why)}</div>` : ''}</div></div>`).join('')}${ledger ? `<div class="x-ledger">${ledger}</div>` : ''}${tg && (tg.goal != null || tg.start != null) ? goalMetric(tg) : ''}${L?.t ? `<div class="x-asof">Updated by the lead ${clock(L.t)}</div>` : ''}</div>`;
+}
+function goalMetric(tg) {
+  const best = tg.best?.value ?? tg.start;
+  const pct = tg.start != null && tg.goal != null && best != null && tg.goal !== tg.start ? Math.max(0, Math.min(1, (best - tg.start) / (tg.goal - tg.start))) : 0;
+  return `<div class="x-metric"><span class="x-mn">${esc(tg.metric)}</span><b>${best ?? '—'}</b><span class="x-bar"><i style="width:${(pct * 100).toFixed(1)}%"></i></span><span>target <b>${tg.goal ?? '—'}</b></span></div>`;
 }
 
 // ---------- the chat ----------
@@ -640,7 +697,7 @@ function ticketCard(r, t) {
 const lastAt = (a) => a.logs.at(-1)?.t ?? a.t;
 /** The first sentence of what an agent last said about its work, in its own words. */
 function saying(a) {
-  const t = a.logs.filter((l) => l.k === 'text').at(-1)?.x;
+  const t = a.logs.map((l) => (l.k === 'text' ? prose(l.x) : '')).filter(Boolean).at(-1);
   if (!t) return null;
   const plain = String(t).replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim();
   if (!plain || /^[{[]/.test(plain)) return null;
@@ -708,6 +765,7 @@ function renderThread() {
   center.classList.toggle('fresh', !r);
   box.innerHTML = '';
   const below = $('#below'); below.innerHTML = '';
+  renderNow(r);
   if (!r) {
     const hero = h('div', 'hero');
     hero.innerHTML = `<h1>What should the organisation work on?</h1><p>in <b>${esc(base(S.settings.dir))}</b></p>`;
@@ -722,38 +780,22 @@ function renderThread() {
     $('#jump').hidden = true;
     return;
   }
-  const tickets = r.tickets;
-  const col = h('div', 'col-c');
-  // old model-rejection notices (now kept in the agent's own log) and repeated resume lines only break up the story
-  const chat = [...r.chat].sort((a, b) => a.t - b.t).filter((c, i, all) => !(c.note && /rejected the model/.test(c.text ?? '')) && !(c.note && /^Picking up where we stopped/.test(c.text ?? '') && all.slice(i + 1).some((x) => x.from === 'user' || /^Picking up/.test(x.text ?? ''))));
-  let mi = 0; const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
-  const placed = new Set(); r._lastMsg = null;
-  if (r.target) col.append(goalCard(r));
-  chat.forEach((c, idx) => {
-    const group = []; while (mi < msgs.length && msgs[mi].t <= c.t) group.push(msgs[mi++]);
-    if (group.length) col.append(transcript(r, group, placed));
-    if (c.from === 'user') { col.append(h('div', 'msg-user', `<div class="bubble">${esc(c.text)}</div>`)); return; }
-    const d = h('div', `msg-dir${c.error ? ' error' : ''}${c.checkin ? ' checkin' : ''}${c.brief ? ' brief' : ''}`);
-    d.innerHTML = `${c.brief ? '<div class="who"><span class="tag">Briefing</span></div>' : ''}${c.report ? `<div class="who"><span class="tag">Report · cycle ${c.cycle ?? 1}</span><span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span></div>` : ''}<div class="md">${md(c.text, tickets)}</div>`;
-    if (c.plan?.length) {
-      const p = h('div', 'plan');
-      for (const w of c.plan) p.append(h('div', 'ws-i', `<div class="wh"><b>${esc(w.title)}</b><span class="k">${esc(w.kind ?? '')}</span></div><p>${esc(w.objective ?? '')}</p>${w.acceptance?.length ? `<ul>${w.acceptance.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>` : ''}`));
-      d.append(p);
-    }
-    const tools = h('div', 'tools');
-    const cp = h('button', 'ib', IC.copy); cp.type = 'button'; cp.title = 'Copy'; cp.onclick = () => navigator.clipboard?.writeText(c.text).then(() => { cp.innerHTML = IC.check; setTimeout(() => { cp.innerHTML = IC.copy; }, 1200); });
-    tools.append(cp);
-    if (c.report) { const rp = h('button', 'ib', `${IC.report}<span>Open report</span>`); rp.type = 'button'; rp.onclick = () => openPanel('report'); tools.append(rp); }
-    tools.append(h('span', 'tm', `Director · ${clock(c.t)}`));
-    d.append(tools);
-    col.append(d);
-  });
-  const rest = msgs.slice(mi);
-  if (rest.length) col.append(transcript(r, rest, placed));
-  if (r.status === 'running' && !r.approval) col.append(liveBlock(r));
+  const col = h('div', 'x-col');
+  let day = '';
+  const dayOf = (t) => { const d = new Date(t); const today = new Date(); const y = new Date(Date.now() - 86400000); return d.toDateString() === today.toDateString() ? 'Today' : d.toDateString() === y.toDateString() ? 'Yesterday' : d.toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+  const needsOpen = new Set(openNeeds(r).map((c) => c.id));
+  for (const it of storyOf(r)) {
+    const d = dayOf(it.t);
+    if (d !== day) { day = d; col.append(h('div', 'x-day', `<span>${esc(d)}</span>`)); }
+    col.append(it.el(needsOpen));
+  }
+  // the lead is reading the team's state to answer you
+  const lastChat = [...r.chat].sort((a, b) => a.t - b.t).at(-1);
+  const answering = [...r.agents.values()].some((a) => a.status === 'running' && /^chat\d+/.test(a.id));
+  if (lastChat?.from === 'user' && answering) col.append(h('div', 'x-msg', `<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>reading the team’s state</span></div><span class="x-thinking"><i></i><i></i><i></i></span></div>`));
   if (r.approval) {
     const card = h('div', 'card');
-    card.innerHTML = `<div class="ch"><b>${r.approval.kind === 'plan' ? 'Approve the plan?' : 'Continue?'}</b></div><div class="md">${md(r.approval.text, tickets)}</div>`;
+    card.innerHTML = `<div class="ch"><b>${r.approval.kind === 'plan' ? 'Approve the plan?' : 'Continue?'}</b></div><div class="md">${md(r.approval.text, r.tickets)}</div>`;
     const row = h('div', 'acts-row');
     const ok = h('button', 'btn ok', r.approval.kind === 'plan' ? 'Approve plan' : 'Continue'); ok.type = 'button';
     ok.onclick = () => call('POST', '/api/org/approve', { runId: r.id, ok: true }).catch((e) => toast(e.message));
@@ -761,12 +803,215 @@ function renderThread() {
     no.onclick = () => { if (r.approval.kind === 'plan') $('#input').focus(); else call('POST', '/api/org/approve', { runId: r.id, ok: false }).catch((e) => toast(e.message)); };
     row.append(ok, no); card.append(row); col.append(card);
   }
-  if (r.status !== 'running' && r.endNote && !chat.some((c) => c.report)) col.append(h('div', 'endnote', esc(r.endNote)));
+  if (r.status !== 'running' && r.endNote && !r.chat.some((c) => c.report)) col.append(h('div', 'endnote', esc(r.endNote)));
   box.append(col);
   if (near || S.jump) { box.scrollTop = box.scrollHeight; S.jump = false; }
   $('#jump').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
 }
 
+const PLAN_RE = /^\s*Plan:\s*\n(?:\s*[-*]\s*\[[ xX]\].*(?:\n|$))+/gm;
+const prose = (x) => String(x ?? '').replace(PLAN_RE, '').trim();
+const firstSentence = (x, max = 240) => { const p = prose(x).replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim(); const m = new RegExp(`^(.{12,${max}}?[.!?])(\\s|$)`).exec(p); return m ? m[1] : p.slice(0, max); };
+const fmtV = (v) => (typeof v !== 'number' ? String(v) : Math.abs(v) >= 100 ? v.toFixed(1).replace(/\.0$/, '') : Math.abs(v) >= 1 ? String(+v.toFixed(2)) : String(+v.toPrecision(3)));
+/**
+ * The chat as a story: your messages, the lead's answers, briefings and questions, and one line for each thing that
+ * happened (a task accepted, blocked or sent back, a line of work reviewed). Internal bookkeeping is left out.
+ */
+function storyOf(r) {
+  const items = [];
+  const chat = [...r.chat].sort((a, b) => a.t - b.t);
+  let lastResume = null;
+  for (const c of chat) {
+    if (c.note && /rejected the model/.test(c.text ?? '')) continue;
+    if (c.checkin && chat.some((x) => x.brief)) continue; // the briefings say it better
+    if (c.note && /^Picking up where we stopped/.test(c.text ?? '')) {
+      if (lastResume && c.t - lastResume.t < 6 * 3600e3 && !chat.some((x) => x.from === 'user' && x.t > lastResume.t && x.t < c.t)) continue;
+      lastResume = c;
+      items.push({ t: c.t, el: () => evRow('loop', 'mute', 'Picked up where it stopped; accepted work stays.', c.t) });
+      continue;
+    }
+    items.push({ t: c.t, el: (open) => chatEl(r, c, open) });
+  }
+  const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
+  const lastOf = new Map(); for (const m of msgs) if (m.ticket) lastOf.set(m.ticket, m);
+  for (const m of msgs) {
+    if (m.kind === 'review' && m.verdict === 'revise' && m.ticket) {
+      const t = r.tickets.get(m.ticket); if (!t) continue;
+      items.push({ t: m.t, el: () => evRow('back', 'mute', `<b>${esc(t.title)}</b> was sent back: ${esc(firstSentence(m.text, 160))}`, m.t, t.id) });
+    } else if (m.kind === 'review' && /^S\d+$/.test(m.from) && !/^Resumed:/.test(m.text ?? '')) {
+      const s = r.streams.get(m.from);
+      items.push({ t: m.t, el: () => evRow('dot', 'mute', `Lead reviewed <b>${esc(s?.title ?? m.from)}</b>: ${esc(firstSentence(m.text.replace(/^(complete|needs_?more|failed):\s*/i, ''), 200))}`, m.t) });
+    }
+  }
+  for (const t of r.tickets.values()) {
+    if (!['accepted', 'blocked', 'failed', 'rejected'].includes(t.status)) continue;
+    const at = lastOf.get(t.id)?.t ?? t.created ?? 0;
+    const last = t.attempts?.at(-1);
+    const res = (last?.results ?? []).slice(0, 3).map((x) => `${esc(x.what || x.metric)} <span class="x-num">${x.baseline != null ? `${fmtV(x.baseline)} → ` : ''}${fmtV(x.value)}</span>`).join(' · ');
+    const who = (() => { const w = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.a`)).at(-1); const rv = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.r`)).at(-1); return w ? `${ROLE_LABEL[t.role] ?? t.role} · ${HSHORT[w.harness] ?? w.harness ?? ''}${rv ? `, checked by ${HSHORT[rv.harness] ?? rv.harness}` : ''}` : ''; })();
+    if (t.status === 'accepted') items.push({ t: at, el: () => evRow('check', 'ok', `<b>${esc(t.title)}</b> — ${res || esc(firstSentence(last?.summary, 200))}`, at, t.id, who) });
+    else if (t.status === 'blocked') items.push({ t: at, el: () => evRow('alert', 'warn', `<b>${esc(t.title)}</b> is blocked: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
+    else items.push({ t: at, el: () => evRow('x', 'bad', `<b>${esc(t.title)}</b> ${t.status === 'rejected' ? 'was rejected' : 'failed'}: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
+  }
+  return items.sort((a, b) => a.t - b.t);
+}
+function evRow(icon, cls, html, t, ticket, hint) {
+  const d = h('div', `x-ev${ticket ? ' link' : ''}`, `<span class="x-g ${cls}">${XI[icon]}</span><div class="x-tx">${html}</div><time>${clock(t)}</time>`);
+  if (ticket) { d.title = `${hint ? `${hint}. ` : ''}Open this task`; d.onclick = (e) => { if (!e.target.closest('a,button')) openTicket(ticket); }; }
+  return d;
+}
+function chatEl(r, c, open) {
+  if (c.from === 'user') return h('div', 'x-user', `<div>${esc(c.text)}</div>`);
+  const lead = (() => { const a = [...r.agents.values()].filter((x) => x.role === 'director' && x.harness).at(-1); return a ? HSHORT[a.harness] ?? a.harness : ''; })();
+  if (c.needs) {
+    const d = h('div', `x-needs${open.has(c.id) ? '' : ' answered'}`, `<span class="x-g warn">${XI.alert}</span><div class="x-tx"><div class="x-who"><b>${open.has(c.id) ? 'Needs you' : 'Answered'}</b><span>${clock(c.t)}</span></div><p>${esc(c.needs.question)}</p></div>`);
+    if (open.has(c.id) && c.needs.options?.length) {
+      const acts = h('div', 'x-acts');
+      c.needs.options.forEach((o, i) => { const b = h('button', `x-btn${i === 0 ? ' pri' : ''}`, esc(o)); b.type = 'button'; b.onclick = () => send(`${o} (re: ${c.needs.question})`); acts.append(b); });
+      d.querySelector('.x-tx').append(acts);
+    }
+    return d;
+  }
+  const d = h('div', `x-msg${c.error ? ' error' : ''}`);
+  const label = c.report ? `Report · cycle ${c.cycle ?? 1}` : c.brief ? 'Briefing' : c.checkin ? 'Check-in' : lead;
+  let body;
+  if (c.brief && c.parts) body = `<div class="x-brief">${[['Where we stand', c.parts.where], ['Running now', c.parts.running], ['Stuck', c.parts.stuck], ['Next', c.parts.next]].filter(([, v]) => v).map(([k, v]) => `<section><h6>${k}</h6><p>${md(v, r.tickets)}</p></section>`).join('')}</div>`;
+  else body = `<div class="md">${md(c.text, r.tickets)}</div>`;
+  if (c.plan?.length) body += `<ol class="x-plan-list">${c.plan.map((w) => `<li><b>${esc(w.title)}</b><span>${esc(firstSentence(w.objective, 180))}</span></li>`).join('')}</ol>`;
+  d.innerHTML = `<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>${esc([label, clock(c.t)].filter(Boolean).join(' · '))}</span>${c.report ? `<span class="verdict ${c.verdict}">${{ met: 'goal met', partial: 'partly met', not_met: 'not met' }[c.verdict] ?? ''}</span>` : ''}</div>${body}</div>`;
+  const tools = h('div', 'tools');
+  const cp = h('button', 'ib', IC.copy); cp.type = 'button'; cp.title = 'Copy'; cp.onclick = () => navigator.clipboard?.writeText(c.text).then(() => { cp.innerHTML = IC.check; setTimeout(() => { cp.innerHTML = IC.copy; }, 1200); });
+  tools.append(cp);
+  if (c.report) { const rp = h('button', 'ib', `${IC.report}<span>Open report</span>`); rp.type = 'button'; rp.onclick = () => openPanel('report'); tools.append(rp); }
+  d.querySelector('.x-tx').append(tools);
+  return d;
+}
+
+/** One plain line for an agent's latest action, from its own words or its last command. */
+function nowOf(a) {
+  const tl = a.logs.filter((l) => l.k === 'tool'); let k = tl.length;
+  while (k > 0 && readable(tl[k - 1].x).kind === 'wait') k--;
+  const waitFrom = k < tl.length ? tl[k].t : null;
+  const waiting = waitFrom && Date.now() - waitFrom > 3 * 60000 ? Date.now() - waitFrom : 0;
+  const said = a.logs.filter((l) => l.k === 'text').map((l) => firstSentence(l.x, 160)).filter(Boolean).at(-1);
+  const step = tl.length ? readable(tl.at(-1).x).text : '';
+  return { waiting, text: said || step || (a.account ? 'Starting…' : 'Waiting for a free account') };
+}
+function renderNow(r) {
+  const box = $('#now');
+  const live = r && r.status === 'running' ? [...r.agents.values()].filter((a) => a.status === 'running') : [];
+  const sugg = r ? ['Where are we?', 'What is blocked?', 'What did we learn so far?'] : [];
+  box.hidden = !r;
+  if (!r) return;
+  box.className = `x-now${S.nowOpen ? ' open' : ''}`;
+  box.innerHTML = '';
+  if (live.length) {
+    const named = (a) => { const d = doing(r, a); return { who: d.who, what: d.what, model: HSHORT[a.harness] ?? a.harness ?? '' }; };
+    const parts = live.slice(0, 3).map((a) => { const n = named(a); const w = nowOf(a); return `${esc(shortTitle(n.what))} <em class="${w.waiting ? 'warn' : ''}">${esc(n.model)} · ${w.waiting ? `waiting ${dur(w.waiting)}` : dur(Date.now() - a.t)}</em>`; });
+    const cyc = Math.max(0, ...[...r.streams.values()].map((s) => s.cycle ?? 0));
+    const queued = [...r.tickets.values()].filter((t) => ['queued', 'waiting'].includes(t.status) && (t.cycle ?? cyc) === cyc);
+    const line = h('button', 'x-nowline', `<span class="x-pulse${live.some((a) => nowOf(a).waiting) ? ' warn' : ''}"></span><span class="x-nowtx"><b>${live.length} working</b> · ${parts.join(' · ')}${live.length > 3 ? ` · and ${live.length - 3} more` : ''}</span><span class="x-nowmore">${queued.length ? `${queued.length} queued ` : ''}${XI.chev}</span>`);
+    line.type = 'button'; line.onclick = () => { S.nowOpen = !S.nowOpen; schedule(); };
+    box.append(line);
+    if (S.nowOpen) {
+      const body = h('div', 'x-nowbody');
+      for (const a of live) {
+        const n = named(a); const w = nowOf(a); const where = placeOf(a);
+        const row = h('button', 'x-ag', `<span class="x-pulse${w.waiting ? ' warn' : ''}"></span><span class="x-agr">${esc(n.who)} <em>${esc(n.model)}</em></span><span class="x-aga">${w.waiting ? `<span class="warn">Waiting ${dur(w.waiting)}</span> — ` : ''}${esc(w.text)}</span><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><time data-since="${a.t}">${dur(Date.now() - a.t)}</time>`);
+        row.type = 'button'; row.title = `${n.who}: ${n.what}`; row.onclick = () => openAgent(a.id);
+        body.append(row);
+      }
+      if (queued.length) body.append(h('div', 'x-next', `Next: ${queued.slice(0, 3).map((t) => `${esc(t.title)}${t.deps?.length ? ` <span class="x-mute">after ${esc(t.deps.map((d) => r.tickets.get(d)?.title ?? d).map(shortTitle).join(', '))}</span>` : ''}`).join(' · ')}${queued.length > 3 ? ` · and ${queued.length - 3} more` : ''}`));
+      box.append(body);
+    }
+  }
+  const sg = h('div', 'x-sugg');
+  for (const q of sugg) { const b = h('button', '', esc(q)); b.type = 'button'; b.onclick = () => send(q); sg.append(b); }
+  box.append(sg);
+}
+const shortTitle = (s) => { const w = String(s ?? '').split(/\s+/); return w.length > 7 ? `${w.slice(0, 7).join(' ')}…` : String(s ?? ''); };
+
+/**
+ * A command, said plainly: what kind of step it is and a short description. Reading, editing, running, waiting
+ * and remote work (Colab, Kaggle) each read the way a person would describe them.
+ */
+function readable(raw) {
+  const x = String(raw ?? '').trim();
+  const tool = /^(Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|Fetch|Search|Subagent:|Plan:|Edit files?)\b\s*(.*)$/s.exec(x);
+  if (tool) {
+    const [, verb, rest] = tool; const obj = rest.split('\n')[0];
+    if (verb === 'Read') return { kind: 'read', text: `Read ${obj}`, obj };
+    if (/Edit|Write/.test(verb)) return { kind: 'edit', text: `${verb === 'Write' ? 'Wrote' : 'Edited'} ${obj}`, obj };
+    if (verb === 'Grep' || verb === 'Glob' || verb === 'Search') return { kind: 'read', text: `Searched for ${obj}`, obj };
+    if (verb === 'Fetch') return { kind: 'read', text: `Read the web page ${obj}`, obj };
+    if (verb === 'Subagent:') return { kind: 'run', text: `Asked a helper to ${obj}`, obj };
+    if (verb === 'Plan:') return { kind: 'plan', text: 'Updated its plan', obj };
+  }
+  const mcp = /^([A-Za-z][\w -]{0,40}): (\S.*)$/.exec(x.split('\n')[0]);
+  if (mcp && !/\bcolab\b|\bkaggle\b/i.test(mcp[1]) && !/[|&;$=]/.test(mcp[1])) return { kind: 'run', text: `Used ${mcp[1]}: ${mcp[2].slice(0, 80)}`, obj: mcp[2] };
+  // a shell line: drop the plumbing (cd, exports, variables, echo) and look at what it really runs
+  const parts = x.replace(/<<'?(\w+)'?[\s\S]*?\n\1\b/g, '').split(/\s*(?:&&|\|\||;|\n)\s*/).map((p) => p.trim()).filter(Boolean)
+    .filter((p) => !/^(cd|export|set|echo|printf|mkdir|true|:|T=|R=|P=|WT=|S=|\w+=\S*$)/.test(p));
+  const main = parts.find((p) => !/^sleep\b/.test(p)) ?? parts[0] ?? x;
+  const sleeps = parts.filter((p) => /^sleep\b/.test(p));
+  const file = (s) => (/([\w./-]+\.(?:py|ipynb|md|json|txt|log|sh|js|mjs|ts|csv|yaml|yml|toml|npz|npy|cfg))/.exec(s)?.[1] ?? '').split('/').slice(-2).join('/');
+  if (/\bcolab\b/i.test(x)) { const sub = /\bcolab\s+(\w+)/.exec(x)?.[1] ?? ''; return { kind: sleeps.length ? 'wait' : 'remote', text: sleeps.length ? 'Waited for the Colab job and checked on it' : sub === 'new' ? 'Asked Colab for a GPU' : sub === 'upload' ? 'Uploaded files to Colab' : sub === 'exec' ? 'Ran code on Colab' : sub === 'stop' ? 'Stopped its Colab session' : 'Checked Colab', where: 'Colab' }; }
+  if (/\bkaggle\s+(kernels|competitions|datasets)\b/.test(x)) { const sub = /\bkaggle\s+\w+\s+(\w+)/.exec(x)?.[1] ?? ''; return { kind: sleeps.length ? 'wait' : 'remote', text: sleeps.length ? 'Waited for the Kaggle job and checked on it' : sub === 'push' ? 'Started a Kaggle notebook run' : sub === 'status' ? 'Checked the Kaggle run' : sub === 'output' ? 'Downloaded the Kaggle results' : sub === 'submit' ? 'Submitted to Kaggle' : 'Used Kaggle', where: 'Kaggle' }; }
+  if (sleeps.length && (!main || main === sleeps[0] || /^(cat|tail|head|grep|ls|ps|nvidia-smi|test|\[)/.test(main))) return { kind: 'wait', text: `Waited and checked${file(main) ? ` ${file(main)}` : ' on a running job'}` };
+  if (/^(pytest|python3? -m pytest|npm (run )?test|node --test|cargo test|go test)/.test(main) || /\bpytest\b/.test(main)) return { kind: 'test', text: 'Ran the tests' };
+  if (/^(\S*python3?|\S*\.venv\/bin\/python|uv run|node|bash|sh|nice|timeout|time)\b/.test(main) && !/ - <</.test(raw) && !/-c ["']/.test(main)) {
+    const f = file(main); return { kind: 'run', text: f ? `Ran ${f}` : `Ran ${main.split(/\s+/).slice(0, 3).join(' ')}` };
+  }
+  if (/python3? - <<|python3? -c|sed -i|apply_patch|\bpatch\b|tee |> ?[\w./-]+\.\w+/.test(raw)) { const f = file(raw); return { kind: 'edit', text: f ? `Edited ${f}` : 'Edited files', obj: f }; }
+  if (/^(cat|sed -n|head|tail|less|wc|ls|find|tree|rg|grep|jq|file|stat|du)\b/.test(main)) { const f = file(main); return { kind: 'read', text: f ? `Looked at ${f}` : 'Looked around the files', obj: f }; }
+  if (/^git\b/.test(main)) return { kind: 'read', text: 'Checked what changed (git)' };
+  if (/^(pip|uv pip|conda|npm i|npm install)\b/.test(main)) return { kind: 'run', text: 'Installed packages' };
+  if (/^(curl|wget)\b/.test(main)) return { kind: 'read', text: 'Downloaded a file' };
+  if (/^(ps|pgrep|nvidia-smi|top|free|df|fuser|flock -n)\b/.test(main)) return { kind: 'read', text: 'Checked running processes' };
+  if (/^flock\b/.test(main)) return { kind: 'run', text: `Took a shared lock and ran ${file(main) || main.split(/\s+/).slice(-1)[0]}` };
+  return { kind: 'run', text: `Ran ${main.split(/\s+/).slice(0, 2).join(' ').slice(0, 60)}` };
+}
+const STEP_ICON = { read: 'read', edit: 'edit', run: 'run', test: 'check', wait: 'clock', remote: 'cloud', plan: 'loop' };
+/** An agent's log as steps a person can follow: its own words, and its commands grouped into plain steps. */
+function stepsOfAgent(a) {
+  const out = [];
+  for (const l of a.logs) {
+    if (l.k === 'text') {
+      const txt = prose(l.x);
+      if (txt && !/^\s*[{[]/.test(txt)) out.push({ t: l.t, kind: 'say', text: txt.length > 420 ? `${txt.slice(0, 420)}…` : txt });
+      continue;
+    }
+    if (l.k === 'err') { out.push({ t: l.t, kind: 'err', text: String(l.x) }); continue; }
+    if (l.k === 'sys') { if (/^running on/.test(l.x)) out.push({ t: l.t, kind: 'start', text: `Started ${String(l.x).replace(/^running /, '')}` }); continue; }
+    if (l.k !== 'tool') continue;
+    const s = readable(l.x);
+    const prev = out.at(-1);
+    // the same kind of step in a row is one step: "Read 6 files", "Waited 4 times over 23 min"
+    if (prev && prev.kind === s.kind && ['read', 'wait', 'edit', 'remote'].includes(s.kind) && (s.kind !== 'remote' || prev.text === s.text)) { prev.n += 1; prev.raw.push(l.x); prev.t1 = l.t; if (s.obj && !prev.objs.includes(s.obj)) prev.objs.push(s.obj); continue; }
+    out.push({ t: l.t, t1: l.t, kind: s.kind, text: s.text, n: 1, raw: [l.x], objs: s.obj ? [s.obj] : [] });
+  }
+  for (const s of out) {
+    if (s.n > 1) {
+      if (s.kind === 'read') s.text = s.objs.length > 1 ? `Looked at ${s.objs.length} files` : `${s.text} and around it`;
+      else if (s.kind === 'edit') s.text = s.objs.length > 1 ? `Edited ${s.objs.length} files` : s.text;
+      else if (s.kind === 'wait') s.text = `${s.text.replace(/^Waited/, 'Waited')} · ${s.n}× over ${dur((s.t1 ?? s.t) - s.t)}`;
+      else s.text = `${s.text} · ${s.n}×`;
+    }
+  }
+  return out;
+}
+/** The agent's latest posted plan: "Plan:" then "- [x] done" / "- [ ] next" lines. */
+function planOf(a) {
+  for (let i = a.logs.length - 1; i >= 0; i--) {
+    const l = a.logs[i];
+    // Claude's to-do list and Codex's plan arrive as "Plan: ✓ done · next" tool lines
+    if (l.k === 'tool' && /^Plan: /.test(l.x)) { const items = [...String(l.x).slice(6).matchAll(/([✓·])\s+([^✓·]+)/g)].map(([, c, t]) => ({ done: c === '✓', text: t.trim() })).filter((x) => x.text); if (items.length) return items; continue; }
+    if (l.k !== 'text') continue;
+    const m = /Plan:\s*\n((?:\s*[-*]\s*\[[ xX]\].*(?:\n|$))+)/.exec(String(l.x));
+    if (m) return m[1].split('\n').map((x) => /\[([ xX])\]\s*(.+)/.exec(x)).filter(Boolean).map(([, c, s]) => ({ done: c !== ' ', text: s.trim() }));
+  }
+  return null;
+}
 function renderComposer() {
   const r = cur();
   const fresh = !r;
@@ -778,7 +1023,7 @@ function renderComposer() {
   if (fresh) loadEstimate();
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   const canResume = !fresh && r.status !== 'running' && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status));
-  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Message the director; it is passed on to the team…' : canResume ? 'Ask about it, or say continue to pick the work up again…' : 'Ask about the results, or ask for more work…';
+  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Ask the lead anything, or tell the team what to change…' : canResume ? 'Ask about it, or say continue to pick the work up again…' : 'Ask about the results, or ask for more work…';
   $('#composerHint').textContent = fresh || r.status === 'running' ? '' : canResume ? 'Say “continue” to resume the unfinished tickets; questions are just answered' : 'Questions are answered; ask for more work to start another cycle';
   sendMode();
 }
@@ -943,22 +1188,19 @@ function acctChip(id, harness) { return id ? `<span class="acct" style="--c:${HC
 const LOG_FILTERS = [['all', 'All'], ['tool', 'Commands'], ['text', 'Messages'], ['err', 'Problems']];
 function panelAgent(p) {
   const r = cur(); const a = r?.agents.get(S.agent) ?? r?.agents.get(`${S.agent}~`);
-  if (!a) { p.append(h('div', 'empty', 'Click a working agent in the chat or the sidebar to follow it here.')); return; }
+  if (!a) { p.append(h('div', 'empty', 'Click a working agent in the Now line or the sidebar to follow it here.')); return; }
   const live = a.status === 'running' && r.status === 'running';
   const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
-  const head = h('div', 'aghead');
-  head.append(h('div', 'agtitle', `${glyph(live ? 'working' : a.status === 'done' ? 'accepted' : r.status !== 'running' && a.status === 'running' ? 'paused' : 'failed')}<b>${esc(ROLE_LABEL[a.role] ?? a.role)}${/\.r\d/.test(a.id) ? ' reviewing' : ''}</b><span>${esc(a.title ?? a.id)}</span>`));
-  const facts = [
-    ['Account', a.account ? `${esc(a.account.replace(/~$/, ''))}${a.harness ? ` <small>${esc(HLABEL[a.harness] ?? a.harness)}</small>` : ''}` : '—'],
-    ['Model', `${esc(a.model ?? 'its default')}${a.effort ? ` <small>effort ${esc(a.effort)}</small>` : ''}`],
-    ['Time', `${dur((a.t1 ?? Date.now()) - a.t)}${live ? ' <small>running</small>' : ''}`],
-    ['Commands', String(a.tools ?? 0)],
-    ['Tokens', a.tokens || a.live ? `${fmtTok((a.tokens ?? 0) + (a.status === 'running' ? a.live ?? 0 : 0))}${a.status === 'running' && a.live ? ' <small>so far</small>' : ''}${a.cost ? ` <small>$${a.cost.toFixed(2)}</small>` : ''}` : '—'],
-  ];
-  if (a.accounts?.length > 1 || a.handovers) facts.push(['Hand-overs', `${a.handovers ?? 0} <small>${esc((a.accounts ?? []).join(' → '))}</small>`]);
-  head.append(h('div', 'agfacts', facts.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')));
-  const acts = h('div', 'agacts');
-  if (t) { const b = h('button', 'ghost', `Ticket ${esc(t.id)}`); b.type = 'button'; b.onclick = () => openTicket(t.id); acts.append(b); }
+  const s = t ? r.streams.get(t.stream) : null;
+  const d = doing(r, a); const w = nowOf(a); const where = placeOf(a);
+  const said = a.logs.filter((l) => l.k === 'text').map((l) => ({ t: l.t, x: prose(l.x) })).filter((l) => l.x && !/^\s*[{[]/.test(l.x)).at(-1);
+  const head = h('div', 'x-ph');
+  const tries = t?.attempts?.length ?? 0;
+  head.innerHTML = `<div class="x-role">${esc([d.who, a.model ?? HSHORT[a.harness] ?? a.harness, s?.title].filter(Boolean).join(' · '))}</div><h3>${esc(t?.title ?? d.what ?? a.title ?? a.id)}</h3>
+    <div class="x-facts"><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><span class="x-tag" ${live ? `data-since="${a.t}"` : ''}>${dur((a.t1 ?? Date.now()) - a.t)}</span>${tries > 1 ? `<span class="x-tag">try ${tries}</span>` : ''}${a.account ? `<span class="x-tag">${esc(a.account.replace(/~$/, ''))}</span>` : ''}${a.tokens || a.live ? `<span class="x-tag">${fmtTok((a.tokens ?? 0) + (live ? a.live ?? 0 : 0))} tokens</span>` : ''}${live ? (w.waiting ? `<span class="x-tag warn">Waiting ${dur(w.waiting)}</span>` : '<span class="x-tag ok">Working</span>') : `<span class="x-tag${a.status === 'done' ? ' ok' : ''}">${a.status === 'done' ? 'Finished' : r.status !== 'running' && a.status === 'running' ? 'Paused' : 'Stopped'}</span>`}</div>
+    ${said ? `<div class="x-said"><div class="x-lbl">In its own words · ${clock(said.t)}</div><div class="md">${md(said.x.length > 600 ? `${said.x.slice(0, 600)}…` : said.x, r.tickets)}</div></div>` : ''}`;
+  const acts = h('div', 'x-pacts');
+  if (t) { const b = h('button', 'ghost', 'Task details'); b.type = 'button'; b.onclick = () => openTicket(t.id); acts.append(b); }
   if (live) {
     const b = h('button', 'ghost', 'Hand over'); b.type = 'button';
     b.title = 'Stop this attempt and give the work, with what it has done so far, to another account. Use it when an agent looks stuck.';
@@ -971,29 +1213,27 @@ function panelAgent(p) {
   head.append(acts);
   if (a.error && !live) head.append(h('div', 'agerr', esc(a.error)));
   p.append(head);
-  // filters
-  const f = S.agentFilter ?? 'all';
-  const fb = h('div', 'agfilter');
-  for (const [k, label] of LOG_FILTERS) {
-    const n = k === 'all' ? a.logs.length : a.logs.filter((l) => l.k === k).length;
-    const b = h('button', f === k ? 'on' : '', `${label}<span>${n}</span>`); b.type = 'button';
-    b.onclick = () => { S.agentFilter = k; delete p.dataset.agent; schedule(); };
-    fb.append(b);
+  const plan = planOf(a);
+  if (plan?.length) {
+    const done = plan.filter((x) => x.done).length; const next = plan.findIndex((x) => !x.done);
+    p.append(h('div', 'x-plan', `<div class="x-lbl">Its plan · ${done} of ${plan.length}</div>${plan.map((x, i) => `<div class="x-pi ${x.done ? 'd' : i === next ? 'n' : ''}">${x.done ? XI.check : i === next ? XI.loop : XI.dot}<span>${esc(x.text)}</span></div>`).join('')}`));
   }
-  p.append(fb);
-  const all = a.logs.filter((l) => f === 'all' || l.k === f);
-  const logs = all.slice(-300);
-  if (all.length > logs.length) p.append(h('div', 'note', `Showing the last ${logs.length} of ${all.length}; Copy log has them all.`));
-  const box = h('div', 'aglog');
-  if (!logs.length) box.append(h('div', 'empty', live ? 'Nothing yet…' : 'Nothing logged.'));
-  for (const l of logs) {
-    const row = h('div', `al ${l.k}`);
-    row.innerHTML = `${l.t ? `<span class="at">${new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })}</span>` : '<span class="at"></span>'}${l.k === 'text' ? `<div class="md">${md(String(l.x), r.tickets)}</div>` : `<span class="ax">${l.k === 'tool' ? GLYPH.term : ''}${esc(String(l.x))}</span>`}`;
+  const raw = !!S.showRaw;
+  const th = h('div', 'x-tlh', `<span class="x-lbl">What it did</span><label><input type="checkbox" ${raw ? 'checked' : ''}> Show commands</label>`);
+  th.querySelector('input').onchange = (e) => { S.showRaw = e.target.checked; delete p.dataset.agent; schedule(); };
+  p.append(th);
+  const box = h('div', `x-tl${raw ? ' raw' : ''}`);
+  const steps = stepsOfAgent(a).slice(-150);
+  if (!steps.length) box.append(h('div', 'empty', live ? 'Nothing yet…' : 'Nothing logged.'));
+  for (const st of steps) {
+    const ic = st.kind === 'say' ? 'say' : st.kind === 'err' ? 'alert' : st.kind === 'start' ? 'play' : STEP_ICON[st.kind] ?? 'run';
+    const cls = st.kind === 'err' ? 'bad' : st.kind === 'wait' ? 'warn' : st.kind === 'test' ? 'ok' : 'mute';
+    const row = h('div', `x-step ${st.kind}`);
+    row.innerHTML = `<time>${new Date(st.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}</time><span class="x-g ${cls}">${XI[ic]}</span><div class="x-tx">${st.kind === 'say' ? `<div class="x-q md">${md(st.text, r.tickets)}</div>` : esc(st.text)}${st.raw ? `<pre class="x-raw">${esc(st.raw.slice(-6).join('\n').slice(0, 3000))}</pre>` : ''}</div>`;
     box.append(row);
   }
-  if (live) box.append(h('div', 'al live', '<span class="at"></span><span class="shimmer">working…</span>'));
+  if (live) box.append(h('div', 'x-step live', `<time></time><span class="x-g"><span class="spin"></span></span><div class="x-tx"><span class="shimmer">${w.waiting ? `Waiting · ${dur(w.waiting)}` : 'Working…'}</span></div>`));
   p.append(box);
-  // follow the end of the log while you are at the bottom; scrolling up stops following
   p.onscroll = () => { if (S.tab === 'agent') S.agentFollow = p.scrollTop + p.clientHeight >= p.scrollHeight - 40; };
   requestAnimationFrame(() => { if (S.agentFollow) p.scrollTop = p.scrollHeight; });
 }
@@ -1520,9 +1760,10 @@ function sendMode() {
   b.setAttribute('aria-label', stop ? 'Stop' : 'Send');
   b.title = stop ? 'Stop this chat and everything its agents started' : '';
 }
-async function send() {
-  if ($('#send').classList.contains('stopping')) { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); return; }
-  const input = $('#input'); const text = input.value.trim(); if (!text) return;
+/** Send a message: what is in the box, or a given text (a suggestion or an answer button), which never means Stop. */
+async function send(given) {
+  if (given == null && $('#send').classList.contains('stopping')) { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); return; }
+  const input = $('#input'); const text = String(given ?? input.value).trim(); if (!text) return;
   closeSuggest();
   if (text.startsWith('/') && !text.startsWith('//')) { input.value = ''; autosize(); await runCommand(text); return; }
   askNotify(); // first send is a click: the moment a browser allows asking
@@ -1530,7 +1771,7 @@ async function send() {
   try {
     if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value, budget: Number($('#budget').value) || 0 }); select(j.runId); }
     else await call('POST', '/api/org/say', { runId: r.id, text });
-    input.value = ''; S.jump = true; autosize();
+    if (given == null) input.value = ''; S.jump = true; autosize();
   } catch (e) { toast(e.message); } finally { $('#send').disabled = false; }
 }
 function autosize() { const t = $('#input'); if (!t.value) { t.style.height = ''; return; } t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`; }

@@ -372,6 +372,11 @@ test('the director briefs in plain words and keeps the target and the best resul
   const b = run.org.chat.find((c) => c.brief);
   assert.ok(b, 'a briefing was posted');
   assert.doesNotMatch(b.text, /```/, 'no JSON in the briefing');
+  assert.equal(b.parts.where.length > 0, true);
+  assert.equal(run.org.ledger.milestones.length, 3);
+  assert.deepEqual(run.org.ledger.ruledOut, ['Unrolling the inner loop']);
+  const asks = run.org.chat.filter((c) => c.needs);
+  assert.equal(asks.length, 1, 'a question is asked once, however many briefings');
   assert.equal(run.org.target.best.value, 30.1);
   assert.match(org.liveState(run), /Target: softmax latency/);
   rmSync(dir, { recursive: true, force: true });

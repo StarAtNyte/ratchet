@@ -173,10 +173,16 @@ async function mockOrg(role, prompt, step) {
     return json({ tickets });
   }
   if (role === 'org-work') {
-    await step('tool', pick(['WebSearch recent results', 'Read src/kernel.py', 'Grep "baseline"']));
-    await step('text', 'Working through the brief.');
-    await step('tool', pick(['Bash python bench.py --n 4096', 'Bash pytest -q', 'WebFetch arxiv.org/abs/2506.13131']));
-    await step('text', 'Writing up the submission.');
+    const slow = Number(process.env.RATCHET_MOCK_SLOW ?? 1);
+    await step('text', 'Plan:\n- [ ] Read the code and earlier attempts\n- [ ] Measure the baseline\n- [ ] Try the change and measure it\n- [ ] Write up the result');
+    await step('text', 'I am reading the kernel and the earlier attempts first, so the measurement compares like with like.');
+    await step('tool', pick(['Read src/kernel.py', 'Search "softmax tiling"', 'Grep "baseline" in src']));
+    await step('tool', 'Read bench.py');
+    await step('text', 'Plan:\n- [x] Read the code and earlier attempts\n- [ ] Measure the baseline\n- [ ] Try the change and measure it\n- [ ] Write up the result');
+    await step('tool', 'python bench.py --n 4096', 900 * slow);
+    await step('text', pick(['The baseline runs at 41.2 ms on this machine; now trying the tiled version.', 'Baseline measured: 41.2 ms. Next, the change.']));
+    await step('tool', pick(['pytest -q', 'python bench.py --n 4096 --tiled']), 900 * slow);
+    await step('text', 'Plan:\n- [x] Read the code and earlier attempts\n- [x] Measure the baseline\n- [x] Try the change and measure it\n- [ ] Write up the result');
     return json({ summary: `Done: ${pick(['baseline reproduced at 41.2 ms', 'tiled variant 1.37x faster than baseline', 'three sources agree on the mechanism', 'found a counterexample at n=37'])}.`, artifacts: ['notes.md'], evidence: [{ claim: 'Measured result', source: 'command: python bench.py --n 4096 -> 30.1 ms' }], status: 'done' }, 'Summary of the work.');
   }
   if (role === 'org-review') {
@@ -199,7 +205,11 @@ async function mockOrg(role, prompt, step) {
     return json({ reply: 'Noted. The team is mid-way: tickets in review are being checked by another model family. Your instruction now goes to every agent that starts from here.', stop: false });
   }
   if (role === 'org-brief') {
-    return { ok: true, text: 'Where we stand: the baseline reproduces at 41.2 ms; the tiled variant is being measured on this machine.\n\nStuck: nothing.\n\nNext: re-measure at n=2^14.\n\n```json\n{"target":{"metric":"softmax latency (ms)","goal":30,"start":41.2,"better":"lower","best":{"value":30.1,"ticket":"T3","note":"tiled"}}}\n```' };
+    return json({ brief: { where: 'The baseline reproduces at 41.2 ms; a tiled version reached 30.1 ms.', running: 'This machine: measuring the tiled version at a larger size.', stuck: 'Nothing.', next: 'Re-measure at n=2^14, then write it up.' },
+      milestones: [{ title: 'Reproduce the baseline', state: 'done', detail: '41.2 ms on the reference input', why: '' }, { title: 'Try a tiled version', state: 'working', detail: '30.1 ms so far', why: 'Making progress: each attempt is faster' }, { title: 'Confirm at a larger size', state: 'todo', detail: 'After the tiled version', why: '' }],
+      known: ['The baseline is 41.2 ms'], ruledOut: ['Unrolling the inner loop'], open: ['Does it hold at n=2^14?'],
+      needs: [{ question: 'Should the team also try the GPU path?', options: ['Yes, try it', 'No, CPU only'] }],
+      target: { metric: 'softmax latency (ms)', goal: 30, start: 41.2, better: 'lower', best: { value: 30.1, ticket: 'T3', note: 'tiled' } } });
   }
   if (role === 'org-triage') {
     const said = /\nUser: ([^\n]*)/.exec(prompt)?.[1] ?? '';

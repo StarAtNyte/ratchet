@@ -44,12 +44,14 @@
   <main class="center" id="center">
     <div class="runbar" id="runbar" hidden>
       <h1 id="chatTitle"></h1>
-      <div class="phase"><span class="dot" id="phaseDot"></span><span id="phaseText"></span></div>
-      <div class="progress" id="progress"></div>
-      <button type="button" class="ghost" id="resumeBtn" hidden title="Continue where it stopped: accepted work stays, unfinished tickets run again">Resume</button>
+      <span class="x-phase" id="phaseText"></span>
+      <div class="x-chips" id="chips"></div>
+      <button type="button" class="ghost" id="resumeBtn" hidden title="Continue where it stopped: accepted work stays, unfinished tasks run again">Resume</button>
       <button type="button" class="ghost danger" id="stopBtn">Stop</button>
     </div>
+    <div class="x-goal" id="goal" hidden></div>
     <div class="thread" id="thread" aria-live="polite"></div>
+    <div class="x-now" id="now" hidden></div>
     <button type="button" class="jump" id="jump" hidden aria-label="Scroll to the latest">↓</button>
     <form class="composer" id="composer">
       <textarea id="input" rows="1" placeholder="Give the organisation a goal…" aria-label="Message"></textarea>
@@ -71,7 +73,7 @@
 
   <aside class="right" aria-label="Details">
     <div class="tabs" role="tablist" id="tabs">
-      <button role="tab" data-tab="ticket">Ticket</button>
+      <button role="tab" data-tab="ticket">Task</button>
       <button role="tab" data-tab="agent">Agent</button>
       <button role="tab" data-tab="board">Board</button>
       <button role="tab" data-tab="team">Team</button>

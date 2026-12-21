@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ratchet — redesign mockup</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../ui/org.css">
+<style>
+/* ——— redesign layer: everything new is prefixed x-, built on the app's own tokens ——— */
+.i { width: 16px; height: 16px; flex: none; display: block; }
+.x-g { width: 24px; height: 24px; flex: none; display: grid; place-items: center; color: var(--text-3); }
+.x-g.ok { color: var(--ok); } .x-g.warn { color: var(--warn); } .x-g.mute { color: var(--text-3); }
+.x-tx { min-width: 0; }
+.x-mute { color: var(--text-3); }
+.x-link { color: var(--accent); cursor: pointer; }
+.x-num { color: var(--ok); font-variant-numeric: tabular-nums; }
+.x-lbl { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); }
+
+/* header bar: title, two chips, stop — one row, one height */
+.x-runbar { display: flex; align-items: center; gap: 12px; }
+.x-runbar h1 { margin-right: auto; }
+.x-chips { display: flex; gap: 8px; }
+.x-chip { height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: 8px; font-size: 12.5px; color: var(--text-2); background: var(--raised); text-decoration: none; }
+.x-chip:hover { background: var(--hover); color: var(--text); }
+.x-chip .i { width: 14px; height: 14px; transition: transform 200ms var(--ease); }
+body.goal-open .x-chip .i { transform: rotate(180deg); }
+.x-chip.warn { color: var(--warn); background: rgb(201 165 109 / 0.1); }
+
+/* goal details: folds out under the header bar, same column as the thread */
+.x-goal { display: none; border-bottom: 1px solid var(--line); max-height: 45vh; overflow-y: auto; }
+body.goal-open .x-goal { display: block; }
+.x-goalin { max-width: 760px; margin: 0 auto; padding: 12px 24px 16px; }
+.x-ms { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.x-ms:first-child { border-top: 0; }
+.x-ms .x-g { height: 20px; }
+.x-ms.done .x-g { color: var(--ok); } .x-ms.run .x-g { color: var(--accent); } .x-ms.block .x-g { color: var(--warn); }
+.x-mt { display: flex; align-items: baseline; gap: 12px; font-size: 13.5px; color: var(--text); line-height: 20px; }
+.x-mt span:first-child { flex: 1; min-width: 0; }
+.x-st { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-ms.block .x-st { color: var(--warn); } .x-ms.done .x-st { color: var(--ok); }
+.x-md { font-size: 12.5px; color: var(--text-2); margin-top: 2px; }
+.x-why { font-size: 12px; color: var(--text-3); margin-top: 4px; }
+.x-ledger { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.x-ledger section { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.x-ledger h6, .x-brief h6 { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-3); }
+.x-ledger ul { margin: 0; padding-left: 16px; font-size: 12.5px; color: var(--text-2); }
+.x-ledger li + li { margin-top: 4px; }
+.x-metric { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 0 12px; height: 40px; border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; color: var(--text-2); }
+.x-metric b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.x-bar { flex: 1; height: 4px; border-radius: 2px; background: var(--press); overflow: hidden; }
+.x-bar i { display: block; height: 100%; background: var(--ok); }
+
+/* the conversation: one column, one 24px lead slot, text always starts at 36px */
+.x-thread { overflow-y: auto; }
+.x-col { max-width: 760px; margin: 0 auto; padding: 24px 24px 16px; display: flex; flex-direction: column; gap: 16px; }
+.x-user { display: flex; justify-content: flex-end; }
+.x-user > div { max-width: 75%; padding: 10px 14px; border-radius: 14px 14px 4px 14px; background: var(--raised); color: var(--text); font-size: 14px; line-height: 1.5; }
+.x-msg, .x-ev, .x-needs { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 12px; }
+.x-ev { grid-template-columns: 24px minmax(0, 1fr) auto; align-items: start; font-size: 13.5px; line-height: 24px; color: var(--text-2); gap: 0 12px; margin: -8px 0; }
+.x-ev b { color: var(--text); font-weight: 500; }
+.x-ev time, .x-step time { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-av { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 600; color: var(--text); background: var(--press); }
+.x-who { display: flex; align-items: baseline; gap: 8px; height: 24px; line-height: 24px; font-size: 12.5px; color: var(--text-3); }
+.x-who b { color: var(--text); font-weight: 600; }
+.x-msg p { margin: 2px 0 8px; font-size: 14px; line-height: 1.6; color: var(--text); }
+.x-msg ul { margin: 0 0 8px; padding-left: 18px; font-size: 14px; line-height: 1.6; } .x-msg li + li { margin-top: 2px; }
+.x-msg p.x-mute { color: var(--text-3); font-size: 13px; }
+.x-day { display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-3); margin: 4px 0; }
+.x-day::before, .x-day::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.x-brief { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin-top: 6px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--line); }
+.x-brief section { padding: 12px 14px; background: var(--panel); }
+.x-brief p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text-2); }
+.x-brief b { color: var(--text); font-weight: 500; }
+.x-needs { padding: 12px 14px 14px 12px; border: 1px solid rgb(201 165 109 / 0.3); border-radius: 12px; background: rgb(201 165 109 / 0.05); }
+.x-needs .x-who b { color: var(--warn); }
+.x-needs p { margin: 2px 0 12px; font-size: 14px; line-height: 1.55; color: var(--text); }
+.x-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.x-btn { height: 32px; padding: 0 14px; border-radius: 8px; font-size: 13px; color: var(--text); background: var(--raised); border: 1px solid var(--line-2); }
+.x-btn:hover { background: var(--hover); }
+.x-btn.pri { background: var(--text); color: var(--bg); border-color: var(--text); }
+.x-thinking { display: inline-flex; gap: 4px; height: 24px; align-items: center; }
+.x-thinking i { width: 5px; height: 5px; border-radius: 50%; background: var(--text-3); animation: xblink 1s infinite; }
+.x-thinking i:nth-child(2) { animation-delay: 0.15s; } .x-thinking i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes xblink { 50% { opacity: 0.3; } }
+
+/* bottom: the Now line, suggestions and the composer share the thread's column */
+.x-bottom { max-width: 760px; width: 100%; margin: 0 auto; padding: 0 24px 16px; }
+.x-bottom .composer { margin: 0; max-width: none; }
+.x-now { margin-bottom: 8px; }
+.x-nowline { display: flex; align-items: center; gap: 12px; width: 100%; height: 32px; padding: 0 12px 0 6px; border-radius: 8px; text-align: left; font-size: 12.5px; color: var(--text-2); }
+.x-nowline:hover { background: var(--hover); }
+.x-pulse { width: 24px; height: 8px; flex: none; position: relative; }
+.x-pulse::after { content: ""; position: absolute; left: 8px; top: 0; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: xblink 1.6s infinite; }
+.x-pulse.warn::after { background: var(--warn); }
+.x-nowtx { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.x-nowtx b { color: var(--text); font-weight: 500; }
+.x-nowtx em, .x-agr em { font-style: normal; color: var(--text-3); font-size: 12px; }
+em.warn, span.warn { color: var(--warn); }
+.x-nowmore { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); white-space: nowrap; }
+.x-nowmore .i { width: 14px; height: 14px; transform: rotate(180deg); transition: transform 200ms var(--ease); }
+.x-now.open .x-nowmore .i { transform: none; }
+.x-nowbody { display: none; margin-top: 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+.x-now.open .x-nowbody { display: block; }
+.x-ag { display: grid; grid-template-columns: 24px 132px minmax(0, 1fr) auto 40px; align-items: center; gap: 12px; width: 100%; height: 40px; padding: 0 12px 0 6px; text-align: left; font-size: 13px; border-top: 1px solid var(--line); }
+.x-ag:first-child { border-top: 0; }
+.x-ag:hover { background: var(--hover); }
+.x-agr { color: var(--text); white-space: nowrap; }
+.x-aga { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.x-ag time { font-size: 11.5px; color: var(--text-3); text-align: right; font-variant-numeric: tabular-nums; }
+.x-next { padding: 10px 12px 10px 42px; font-size: 12px; color: var(--text-3); border-top: 1px solid var(--line); }
+.x-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; color: var(--text-2); background: var(--raised); white-space: nowrap; }
+.x-tag.acc { color: var(--accent); background: var(--accent-bg); } .x-tag.warn { color: var(--warn); background: rgb(201 165 109 / 0.1); }
+.x-sugg { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.x-sugg button { height: 28px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line-2); font-size: 12.5px; color: var(--text-2); }
+.x-sugg button:hover { background: var(--hover); color: var(--text); }
+.x-team { font-size: 12px; color: var(--text-3); margin-right: auto; }
+.composer textarea { overflow: hidden; }
+.composer .ctl .i, .composer .send .i { width: 15px; height: 15px; }
+
+/* side panel: one agent, readable top to bottom */
+.x-panel { padding: 0; overflow-y: auto; overflow-x: hidden; }
+.x-ph { padding: 16px; border-bottom: 1px solid var(--line); }
+.x-role { font-size: 12px; color: var(--text-3); }
+.x-ph h3 { margin: 4px 0 10px; font-size: 15px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+.x-facts { display: flex; flex-wrap: wrap; gap: 6px; }
+.x-said { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font-size: 13px; line-height: 1.55; color: var(--text); }
+.x-said .x-lbl { margin-bottom: 4px; }
+.x-plan { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.x-plan .x-lbl { margin-bottom: 6px; }
+.x-pi { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 8px; align-items: center; height: 26px; font-size: 13px; color: var(--text-2); }
+.x-pi .i { width: 14px; height: 14px; justify-self: center; color: var(--text-3); }
+.x-pi.d { color: var(--text-3); } .x-pi.d .i { color: var(--ok); }
+.x-pi.n { color: var(--text); } .x-pi.n .i { color: var(--accent); }
+.x-tlh { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 4px; }
+.x-tlh label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); cursor: pointer; }
+.x-tl { padding: 0 16px 24px; }
+.x-step { display: grid; grid-template-columns: 40px 24px minmax(0, 1fr); column-gap: 8px; padding: 6px 0; font-size: 13px; line-height: 20px; color: var(--text-2); }
+.x-step time { line-height: 20px; }
+.x-step .x-g { height: 20px; }
+.x-step .x-g .i { width: 14px; height: 14px; }
+.x-step b { color: var(--text); font-weight: 500; }
+.x-step .x-q { color: var(--text); display: block; padding-left: 10px; border-left: 2px solid var(--line-2); }
+.x-raw { display: none; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); font: 11.5px/1.5 var(--mono); color: var(--text-3); white-space: pre-wrap; word-break: break-word; }
+.x-tl.raw .x-raw { display: block; }
+.x-files { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.x-files .x-lbl { margin-bottom: 6px; text-transform: none; letter-spacing: 0; font-weight: 400; font-size: 12px; }
+.x-f { display: grid; grid-template-columns: minmax(0, 1fr) 44px 44px; gap: 8px; height: 24px; align-items: center; font: 12px var(--mono); color: var(--text-2); }
+.x-f span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.x-f .p { color: var(--ok); text-align: right; } .x-f .m { color: var(--bad); text-align: right; }
+
+/* the middle column: header, goal details, thread, bottom */
+.center { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+.x-runbar { grid-row: 1; } .x-goal { grid-row: 2; } .x-thread { grid-row: 3; padding: 0; } .x-bottom { grid-row: 4; }
+.x-bottom .composer { grid-row: auto; width: 100%; margin: 0; }
+.x-nowline { padding: 0 12px 0 0; }
+.x-bottom .composer .row { margin-left: -8px; }
+.x-bottom .composer .send { margin-left: 8px; }
+/* scrollbars: thin, quiet */
+* { scrollbar-width: thin; scrollbar-color: var(--press) transparent; }
+.x-mocknote { position: fixed; left: 24px; bottom: 20px; width: 232px; z-index: 50; font-size: 11px; color: var(--text-3); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+</style>
+</head>
+<body class="rp">
+<div id="app">
+<header class="top">
+    <div class="tl">
+      <div class="brand"><span class="cog" aria-hidden="true"></span><span>Ratchet</span></div>
+      <button type="button" class="ghost ib" id="harnessBtn" title="Connect harnesses and accounts"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 1.8v3M10.5 1.8v3M4 4.8h8v2.5a4 4 0 01-8 0V4.8zM8 11.3v3"></path></svg><span>Harnesses</span></button>
+    </div>
+    <div class="tc" style="left: 838.156px;"><button type="button" class="wsbtn" id="wsBtn" aria-haspopup="menu" title="/tmp/claude-1000/s/691688909847/scratchpad/SiClink · switch workspace"><span class="ic"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"></rect><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"></rect><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"></rect><rect x="9" y="9" width="4.5" height="4.5" rx="1"></rect></svg></span><span class="nm">SiClink</span><span class="cv"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6.5L8 10l3.5-3.5"></path></svg></span></button></div>
+    <div class="tr">
+      <dl class="meters" id="meters"><div><dt>Agents</dt><dd>2 live / 84</dd></div><div><dt>Tokens</dt><dd>297k</dd></div><div><dt>Cost</dt><dd>$0.39</dd></div></dl>
+      
+      <button type="button" class="ghost ib" id="usageBtn" title="Usage of every account"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11a5.5 5.5 0 1111 0"></path><path d="M8 11l2.6-3.2"></path></svg><span>Usage</span></button>
+      <button type="button" class="ghost ib" data-open="board" title="Tickets board" aria-pressed="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5"></rect><path d="M6 2.5v11M10 2.5v11"></path></svg><span>Board</span></button>
+      <button type="button" class="ghost ib" data-open="team" title="Roles, accounts and limits" aria-pressed="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5.5" r="2.2"></circle><path d="M2 13c.4-2.2 2-3.5 4-3.5s3.6 1.3 4 3.5"></path><path d="M10.5 3.5a2 2 0 010 4M12 9.8c1.1.5 1.8 1.6 2 3.2"></path></svg><span>Team</span></button>
+      <button type="button" class="ghost ib" data-open="report" title="Director's report" aria-pressed="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 1.8h5.2L12.5 5v8.2c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1V2.8c0-.6.4-1 1-1z"></path><path d="M9 1.8V5h3.5M5.5 8.5h5M5.5 11h3.5"></path></svg><span>Report</span></button>
+      <a class="ghost ib dim" id="classicLink" href="/classic?t=826fc1ba17524c7dac6803fa14625b66" title="Classic swarm view"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h7"></path></svg></a>
+      <span class="chip ok" id="conn" title="Connected"></span>
+    </div>
+  </header>
+<aside class="left" aria-label="Chats and files">
+    <section class="pane chatpane">
+      <h2><span>Chats</span><span class="hbtns"><button type="button" class="icon" id="newChat" title="New chat" aria-label="New chat"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"></path></svg></button></span></h2>
+      <nav id="chatTree" class="tree"><div class="node chat on"><div class="nrow" title="Get the SiClink score to 70"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl live"><i></i></span><span class="t">Get the SiClink score to 70</span><span class="n"></span></button><button class="nmore" type="button" title="Chat options" aria-label="Chat options"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="3.5" cy="8" r=".9" fill="currentColor" stroke="none"></circle><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"></circle><circle cx="12.5" cy="8" r=".9" fill="currentColor" stroke="none"></circle></svg></button></div><div class="kids"><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl live"><i></i></span><span class="t">Task 2 cross-day alignment</span><span class="n">0/2</span></button></div><div class="kids"><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl warn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"></path><path d="M3.5 7.5H9a3 3 0 010 6H8"></path></svg></span><span class="t">Combine the alignment steps and compare</span><span class="n">3/10</span></button></div><div class="kids"><div class="leaf click" title="T1.a2 · T1 Combine the alignment steps and compare (attempt 2) (click for its live log)"><span class="t"><span class="role">Researcher</span><span class="acct">codex-3</span></span><span class="n" data-since="1797867630196">1s</span><span class="now">Grep "baseline"</span></div></div></div><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl warn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"></path><path d="M3.5 7.5H9a3 3 0 010 6H8"></path></svg></span><span class="t">Measure the Task 3 GPU speed-up</span><span class="n">4/10</span></button></div><div class="kids"><div class="leaf click" title="T2.a2 · T2 Measure the Task 3 GPU speed-up (attempt 2) (click for its live log)"><span class="t"><span class="role">Engineer</span><span class="acct">claude-1</span></span><span class="n" data-since="1797867630828">0s</span></div></div></div></div></div><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl live"><i></i></span><span class="t">Task 3 single-trial decoding</span><span class="n">1/3</span></button></div><div class="kids"><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl warn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"></path><path d="M3.5 7.5H9a3 3 0 010 6H8"></path></svg></span><span class="t">Measure the Task 3 GPU speed-up</span><span class="n">4/10</span></button></div><div class="kids"><div class="leaf click" title="T6.a2 · T6 Measure the Task 3 GPU speed-up (attempt 2) (click for its live log)"><span class="t"><span class="role">Researcher</span><span class="acct">codex-2</span></span><span class="n" data-since="1797867629870">1s</span><span class="now">Read src/kernel.py</span></div></div></div><div class="node shut "><div class="nrow"><button class="car" type="button" tabindex="-1"></button><button class="nmain" type="button"><span class="gl wait"><i></i></span><span class="t">Build the discriminative decoder</span><span class="n"></span></button></div></div><div class="node shut "><div class="nrow"><button class="car" type="button" tabindex="-1"></button><button class="nmain" type="button"><span class="gl ok"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 8.3l2.3 2.2 4.7-5"></path></svg></span><span class="t">Build the discriminative decoder</span><span class="n">9/10</span></button></div></div></div></div><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl live"><i></i></span><span class="t">Fine-timing neural network</span><span class="n">0/3</span></button></div><div class="kids"><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl warn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5L3.5 7.5 6 10"></path><path d="M3.5 7.5H9a3 3 0 010 6H8"></path></svg></span><span class="t">Precompute the scoring tables</span><span class="n">5/10</span></button></div><div class="kids"><div class="leaf click" title="T4.a2 · T4 Precompute the scoring tables (attempt 2) (click for its live log)"><span class="t"><span class="role">Engineer</span><span class="acct">codex-1</span></span><span class="n" data-since="1797867629796">1s</span><span class="now">Grep "baseline"</span></div></div></div><div class="node "><div class="nrow"><button class="car" type="button" aria-label="Collapse"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></button><button class="nmain" type="button"><span class="gl live"><i></i></span><span class="t">Precompute the scoring tables</span><span class="n"></span></button></div><div class="kids"><div class="leaf click" title="T3.r1 · Review T3 (click for its live log)"><span class="t"><span class="role">Reviewer reviewing</span><span class="acct">codex-3</span></span><span class="n" data-since="1797867629201">2s</span><span class="now">Read notes.md</span></div></div></div><div class="node shut "><div class="nrow"><button class="car" type="button" tabindex="-1"></button><button class="nmain" type="button"><span class="gl wait"><i></i></span><span class="t">Combine the alignment steps and compare</span><span class="n"></span></button></div></div></div></div></div></div></nav>
+    </section>
+    <div class="gutter h" data-g="hf" role="separator" aria-orientation="horizontal" aria-label="Resize files" tabindex="0"></div>
+    <section class="pane files">
+      <h2><button type="button" class="fold" id="filesFold"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"></path></svg></span><span>Files</span></button><span class="hbtns"><button type="button" class="icon" id="filesUp" title="Refresh" aria-label="Refresh files"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 11-1.5-3.6M13 2.5v3h-3"></path></svg></button></span></h2>
+      <div id="fileTree" class="ftree"><button class="frow dir hid" type="button" title=".ratchet"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">.ratchet</span><span class="sz"></span></button><button class="frow dir" type="button" title="data"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">data</span><span class="sz"></span></button><button class="frow dir" type="button" title="docs"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">docs</span><span class="sz"></span></button><button class="frow dir" type="button" title="experiments"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">experiments</span><span class="sz"></span></button><button class="frow dir" type="button" title="kernels"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">kernels</span><span class="sz"></span></button><button class="frow dir" type="button" title="refs"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">refs</span><span class="sz"></span></button><button class="frow dir" type="button" title="work"><span class="car"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"></path></svg></span><span class="ic" style=""><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.4 1.5H13c.69 0 1.25.56 1.25 1.25v6.5c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25v-8z"></path></svg></span><span class="nm">work</span><span class="sz"></span></button><button class="frow" type="button" title="AGENTS.md"><span class="car"></span><span class="ic" style="color:#8b9cff"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.75h5l3.25 3.25v8.25c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1V2.75c0-.55.45-1 1-1z"></path><path d="M9 1.75V5h3.25"></path></svg></span><span class="nm">AGENTS.md</span><span class="sz">8 B</span></button></div>
+    </section>
+  </aside>
+  <div class="gutter v" role="separator"></div>
+
+  <main class="center" id="center">
+    <div class="runbar x-runbar">
+      <h1>Get the SiClink score to 70</h1>
+      <div class="x-chips">
+        <button type="button" class="x-chip" onclick="toggleGoal()">1 of 5 milestones <svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6 8 9.5 11.5 6"/></svg></button>
+        <a class="x-chip warn" href="#needs">1 needs you</a>
+      </div>
+      <button type="button" class="ghost danger">Stop</button>
+    </div>
+    <div class="x-goal" id="goal">
+      <div class="x-goalin">
+        <div class="x-ms done"><span class="x-g"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><div class="x-mt"><span>Rule out dead ends and confirm the prize rules</span><span class="x-st">Done</span></div><div class="x-md">5 ideas tested, none held up · eligibility checklist written</div></div></div>
+        <div class="x-ms run"><span class="x-g"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg></span><div class="x-tx"><div class="x-mt"><span>Decode Task 2 better across recording days</span><span class="x-st">3 of 5</span></div><div class="x-md">Alignment and re-estimation built; combining and comparing them now</div><div class=x-why>Lead: making progress — the comparison’s first fold looks right</div></div></div>
+        <div class="x-ms run"><span class="x-g"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg></span><div class="x-tx"><div class="x-mt"><span>Decode Task 3 better from single trials</span><span class="x-st">3 of 5</span></div><div class="x-md">New decoder 14.27 → 15.99 on the local test; GPU speed-up being measured</div></div></div>
+        <div class="x-ms block"><span class="x-g"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5 14 13H2L8 2.5Z"/><path d="M8 6.5v3"/><path d="M8 11.4v.1"/></svg></span><div class="x-tx"><div class="x-mt"><span>Train the fine-timing neural network</span><span class="x-st">Blocked</span></div><div class="x-md">Needs a GPU; Colab has refused one for two days</div><div class=x-why>Lead: going in circles — third GPU attempt failed the same way, so it asks you</div></div></div>
+        <div class="x-ms todo"><span class="x-g"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.5" fill="currentColor" stroke="none"/></svg></span><div class="x-tx"><div class="x-mt"><span>Combine everything into a new submission and score it</span><span class="x-st">Not started</span></div><div class="x-md">Starts when the lines above finish</div></div></div>
+        <div class="x-ledger">
+          <section><h6>What we know</h6><ul><li>Best full score is 49.03</li><li>New Task 3 decoder: +1.7 locally</li><li>Task 2 re-estimation helps one mouse a lot</li></ul></section>
+          <section><h6>Ruled out</h6><ul><li>Finer time bins</li><li>Pre-stimulus brain state</li><li>Count-based likelihoods</li><li>Belief-propagation matching</li></ul></section>
+          <section><h6>Still open</h6><ul><li>Does the GPU optimiser beat the current one?</li><li>Do the Task 2 and 3 gains add up?</li></ul></section>
+        </div>
+        <div class="x-metric"><span>Leaderboard score</span><b>49.03</b><span class="x-bar"><i style="width:0%"></i></span><span>target <b>70</b></span></div>
+      </div>
+    </div>
+
+    <div class="thread x-thread" id="thread">
+      <div class="x-col">
+        <div class="x-user"><div>see @docs/progress.md, i want to get to a score of 70 in this, see also we already have public solutions with 59–60 scores, cant use them but can try to create them / learn from them…</div></div>
+
+        <div class="x-msg">
+          <span class="x-av">L</span>
+          <div class="x-tx">
+            <div class="x-who"><b>Lead</b><span>Antigravity · Dec 18, 7:54 PM</span></div>
+            <p>We’re at 49.03; public solutions reach 59–60. I’ll run four lines of work at once:</p>
+            <ul><li><b>A shared scoring setup</b> and a fine-timing neural network (needs a GPU)</li><li><b>Task 2</b> — line recordings up across days before decoding</li><li><b>Task 3</b> — better single-trial decoding and a faster GPU optimiser</li><li><b>Research</b> — test our five riskiest ideas and check the prize rules</li></ul>
+            <p class="x-mute">Each task goes to an engineer or researcher; a reviewer from another model checks it before it counts.</p>
+          </div>
+        </div>
+
+        <div class="x-day"><span>Dec 19</span></div>
+        <div class="x-ev"><span class="x-g ok"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><b>Research finished.</b> None of the 5 ideas held up, so 5 dead ends are ruled out; the prize-rules checklist is done. <a class="x-link">docs/research_falsification.md</a></div><time>2:10 PM</time></div>
+        <div class="x-ev"><span class="x-g ok"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><b>Task 3 decoder improved</b> from <span class="x-num">14.27 → 15.99</span> on the local test. <span class="x-mute">Engineer · Codex, checked by Claude</span></div><time>4:32 PM</time></div>
+        <div class="x-ev"><span class="x-g ok"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><b>Task 2 re-estimation</b> raised accuracy on simulated data <span class="x-num">38% → 63%</span> for one mouse, 5% → 7% for the other.</div><time>6:05 PM</time></div>
+        <div class="x-ev"><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg></span><div class="x-tx">2 tasks were sent back for fixes and accepted on the second try.</div><time>7:40 PM</time></div>
+        <div class="x-ev"><span class="x-g warn"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5 14 13H2L8 2.5Z"/><path d="M8 6.5v3"/><path d="M8 11.4v.1"/></svg></span><div class="x-tx"><b>GPU work stalled.</b> Colab refused L4, T4 and A100 GPUs in 4 tries; the neural-network line is on hold.</div><time>9:12 PM</time></div>
+
+        <div class="x-day"><span>Dec 20</span></div>
+        <div class="x-msg">
+          <span class="x-av">L</span>
+          <div class="x-tx">
+            <div class="x-who"><b>Lead</b><span>Briefing · 9:36 PM</span></div>
+            <div class="x-brief">
+              <section><h6>Where we stand</h6><p>No new full score yet — still 49.03. Research is done; the Task 3 decoder improved locally (14.27 → 15.99).</p></section>
+              <section><h6>Running now</h6><p><b>This machine:</b> combining the Task 2 alignment steps. <b>Colab:</b> measuring the Task 3 GPU speed-up.</p></section>
+              <section><h6>Stuck</h6><p>The neural network needs a GPU; Colab keeps refusing one.</p></section>
+              <section><h6>Next</h6><p>Task 2 predictions for the new session, then combine everything into a submission.</p></section>
+            </div>
+          </div>
+        </div>
+
+        <div class="x-day"><span>Today</span></div>
+        <div class="x-user"><div>so no progress</div></div>
+        <div class="x-msg">
+          <span class="x-av">L</span>
+          <div class="x-tx">
+            <div class="x-who"><b>Lead</b><span>replied in 23 s</span></div>
+            <p>On the leaderboard, right — still 49.03, because nothing has been combined into a new submission yet. Underneath, 3 of the 5 building blocks work and one improved Task 3 by 1.7 points locally. The real bottleneck is the GPU.</p>
+          </div>
+        </div>
+
+        <div class="x-needs" id="needs">
+          <span class="x-g warn"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5 14 13H2L8 2.5Z"/><path d="M8 6.5v3"/><path d="M8 11.4v.1"/></svg></span>
+          <div class="x-tx">
+            <div class="x-who"><b>Needs you</b></div>
+            <p>Colab has refused a GPU for two days, so the neural network can’t train. How should we get one?</p>
+            <div class="x-acts"><button type="button" class="x-btn pri">Use Kaggle’s free GPU</button><button type="button" class="x-btn">Keep trying Colab</button><button type="button" class="x-btn">Skip GPU work for now</button></div>
+          </div>
+        </div>
+        <div id="answers"></div>
+      </div>
+    </div>
+
+    <div class="x-bottom">
+      <div class="x-now" id="now">
+        <button type="button" class="x-nowline" onclick="document.getElementById('now').classList.toggle('open')">
+          <span class="x-pulse"></span>
+          <span class="x-nowtx"><b>2 working</b> · Task 2 comparison <em>Codex · 18m</em> · Task 3 GPU speed-up <em class="warn">Claude · waiting for a GPU 12m</em></span>
+          <span class="x-nowmore">2 queued <svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 6 8 9.5 11.5 6"/></svg></span>
+        </button>
+        <div class="x-nowbody">
+          <button type="button" class="x-ag" onclick="openAgent()"><span class="x-pulse"></span><span class="x-agr">Engineer <em>Codex</em></span><span class="x-aga">Combining the Task 2 alignment steps and running the full comparison</span><span class="x-tag">This machine</span><time>18m</time></button>
+          <button type="button" class="x-ag" onclick="openAgent()"><span class="x-pulse warn"></span><span class="x-agr">Engineer <em>Claude</em></span><span class="x-aga"><span class="warn">Waiting for a Colab GPU · 12m</span> — measuring the Task 3 GPU speed-up</span><span class="x-tag acc">Colab</span><time>31m</time></button>
+          <div class="x-next">Next: Task 2 predictions for the new session, after the comparison · Task 3 write-up, after the GPU measurement</div>
+        </div>
+      </div>
+      <div class="x-sugg"><button type="button" onclick="ask(this.textContent)">Where are we?</button><button type="button" onclick="ask(this.textContent)">What is the Colab engineer stuck on?</button><button type="button" onclick="ask(this.textContent)">What did we learn so far?</button></div>
+      <form class="composer" onsubmit="event.preventDefault(); ask(document.getElementById('input').value || 'Where are we?')">
+        <textarea id="input" rows="1" placeholder="Ask the lead anything, or tell the team what to change…"></textarea>
+        <div class="row">
+          <button type="button" class="ctl" title="Reference a file"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.5"/><path d="M10.5 8v1a1.75 1.75 0 0 0 3.5 0V8a6 6 0 1 0-2.4 4.8"/></svg></button>
+          <span class="x-team">Lead: Antigravity · workers: Claude, Codex</span>
+          <button type="submit" class="send" aria-label="Send"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <div class="gutter v" role="separator"></div>
+
+  <aside class="right" aria-label="Details">
+    <div class="tabs" role="tablist">
+      <button role="tab">Task</button><button role="tab" class="on">Agent</button><button role="tab">Board</button><button role="tab">Team</button><button role="tab">Files</button><button role="tab">Report</button>
+      <button type="button" class="icon close" onclick="document.body.classList.remove('rp')" aria-label="Close panel"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+    </div>
+    <div class="panel x-panel">
+      <div class="x-ph">
+        <div class="x-role">Engineer · Claude Opus · Task 3 line</div>
+        <h3>Measure the Task 3 GPU speed-up</h3>
+        <div class="x-facts"><span class="x-tag acc">Colab GPU</span><span class="x-tag">31 min</span><span class="x-tag">2nd try</span><span class="x-tag warn">Waiting for a GPU</span></div>
+        <div class="x-said"><div class="x-lbl">In its own words · 2 min ago</div>Colab answered “no capacity” again. Trying a T4 next; if that fails I’ll run a smaller test on this machine and report what couldn’t run.</div>
+      </div>
+      <div class="x-plan">
+        <div class="x-lbl">Its plan · 3 of 5</div>
+        <div class="x-pi d"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg><span>Read the benchmark and earlier attempts</span></div>
+        <div class="x-pi d"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg><span>Make the benchmark honest and time-limited</span></div>
+        <div class="x-pi d"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg><span>Pass a small test on this machine</span></div>
+        <div class="x-pi n"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v2.5h-2.5"/></svg><span>Run it on a Colab GPU (L4, else T4)</span></div>
+        <div class="x-pi"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.5" fill="currentColor" stroke="none"/></svg><span>Report speed and score against the current method</span></div>
+      </div>
+      <div class="x-tlh"><span class="x-lbl">What it did</span><label><input type="checkbox" onchange="document.getElementById('tl').classList.toggle('raw', this.checked)"> Show commands</label></div>
+      <div class="x-tl" id="tl">
+        <div class="x-step"><time>20:00</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3.5v9l7-4.5-7-4.5Z"/></svg></span><div class="x-tx"><b>Started</b> on Claude Opus, from where the last attempt stopped</div></div>
+        <div class="x-step has"><time>20:01</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h4a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 0-1.5-1.5h-4Z"/><path d="M13.5 4.5h-4A1.5 1.5 0 0 0 8 6v6.5A1.5 1.5 0 0 1 9.5 11h4Z"/></svg></span><div class="x-tx"><b>Read</b> the benchmark code and two earlier attempts <span class="x-mute">· 8 files</span><pre class="x-raw">cat bench_gpu_ocf.py; cat grad_fix_notes.md | head -60
+cat expected_ocf.py amortized_ocf_unet.py
+cat T23/colab/colab_runner.sh; tail -30 T23/colab/runner.log</pre></div></div>
+        <div class="x-step"><time>20:01</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10v6H7l-3 2.5v-2.5H3Z"/></svg></span><div class="x-tx"><span class="x-q">Colab is free (no active sessions). I’m reviewing the benchmark code before I run it on an L4.</span></div></div>
+        <div class="x-step has"><time>20:02</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3 13 5.5 6 12.5H3.5V10Z"/></svg></span><div class="x-tx"><b>Edited</b> the optimiser to time each phase <span class="x-mute">· expected_ocf.py</span><pre class="x-raw">python3 - <<'E' … rep('from pathlib import Path\nimport sys\n', …)</pre></div></div>
+        <div class="x-step has"><time>20:04</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3 13 5.5 6 12.5H3.5V10Z"/></svg></span><div class="x-tx"><b>Rewrote</b> the benchmark: honest training split, calibrated confidence, a settings sweep with a time limit <span class="x-mute">· bench_gpu_ocf.py</span><pre class="x-raw">Write experiments/ws3_task3_decoding/bench_gpu_ocf.py</pre></div></div>
+        <div class="x-step has"><time>20:04</time><span class="x-g ok"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><b>Ran a small test</b> on this machine (8 rows per mouse): passed — no leakage, no bad values <span class="x-mute">· 23 min, 2 runs</span><pre class="x-raw">timeout 1500 nice .venv/bin/python bench_gpu_ocf.py --device cpu --rows-per-mouse 8 …
+→ exit 0, nonfinite 0, every method present</pre></div></div>
+        <div class="x-step"><time>20:27</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3.5v9l7-4.5-7-4.5Z"/></svg></span><div class="x-tx"><b>Started the Colab run</b> on an L4 GPU, holding the shared Colab lock</div></div>
+        <div class="x-step has"><time>20:34</time><span class="x-g warn"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5 14 13H2L8 2.5Z"/><path d="M8 6.5v3"/><path d="M8 11.4v.1"/></svg></span><div class="x-tx"><b>Colab refused the GPU</b> (“503: no capacity”) and retried every 2 minutes <span class="x-mute">· checked 4× over 23 min</span><pre class="x-raw">sleep 400; cat runner.log
+sleep 590; tail -4 runner.log
+sleep 595; tail -2 runner.log</pre></div></div>
+        <div class="x-step"><time>20:57</time><span class="x-g warn"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h8"/><path d="M8.5 5 11.5 8 8.5 11"/><path d="M13.5 3.5v9"/></svg></span><div class="x-tx"><b>The lead stopped the wait</b> after 23 min: “carry on with what can run now”</div></div>
+        <div class="x-step"><time>20:59</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10v6H7l-3 2.5v-2.5H3Z"/></svg></span><div class="x-tx"><span class="x-q">I’m shrinking the Colab upload (precomputed features instead of the 116 MB raw data) before relaunching.</span></div></div>
+        <div class="x-step"><time>21:00</time><span class="x-g mute"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3 13 5.5 6 12.5H3.5V10Z"/></svg></span><div class="x-tx"><b>Edited</b> 3 files to upload 13 MB instead of 116 MB</div></div>
+        <div class="x-step"><time>21:03</time><span class="x-g ok"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg></span><div class="x-tx"><b>Ran the small test again</b> — passed</div></div>
+        <div class="x-step"><time>21:04</time><span class="x-g warn"><svg class="i " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3l2 1.5"/></svg></span><div class="x-tx"><b>Waiting for a Colab GPU</b> (T4 now) <span class="x-mute">· 12 min so far</span></div></div>
+        <div class="x-files"><div class="x-lbl">Changed in its own copy — reaches your folder only if the reviewer accepts</div>
+          <div class="x-f"><span>experiments/ws3_task3_decoding/bench_gpu_ocf.py</span><span class="p">+412</span><span class="m">−210</span></div>
+          <div class="x-f"><span>experiments/ws3_task3_decoding/expected_ocf.py</span><span class="p">+96</span><span class="m">−31</span></div>
+          <div class="x-f"><span>experiments/ws3_task3_decoding/amortized_ocf_unet.py</span><span class="p">+30</span><span class="m">−7</span></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+</div>
+<div class="x-mocknote">Mockup · real SiClink content · click “1 of 5 milestones”, an agent in the Now line, a suggestion, or “Show commands”</div>
+<script>
+function toggleGoal() { document.body.classList.toggle('goal-open'); }
+function openAgent() { document.body.classList.add('rp'); }
+const ANSWERS = {
+  'Where are we?': 'Still 49.03 on the leaderboard — nothing has been combined into a new submission yet. Of 5 milestones, research is done; Task 2 and Task 3 are each 3 of 5 steps in; the neural network is blocked on a GPU; the final submission hasn’t started. Two engineers are working: one on this machine, one waiting for Colab.',
+  'What is the Colab engineer stuck on?': 'Colab keeps answering “no capacity” for an L4. It already cut its upload from 116 MB to 13 MB and its small local test passes. It’s trying a T4 now; if that fails within 15 minutes it runs a smaller test here and reports what it couldn’t measure.',
+  'What did we learn so far?': 'Five risky ideas didn’t hold up — finer time bins, pre-stimulus state, count likelihoods, belief-propagation matching and the rare Task 1 glyphs — so we stop spending on them. What worked: a new Task 3 decoder (+1.7 locally) and a Task 2 re-estimation method that helps one mouse a lot.'
+};
+function ask(q) {
+  q = q.trim(); const box = document.getElementById('answers');
+  const u = document.createElement('div'); u.className = 'x-user'; u.innerHTML = '<div></div>'; u.firstChild.textContent = q; box.append(u);
+  const l = document.createElement('div'); l.className = 'x-msg'; l.style.marginTop = '16px';
+  l.innerHTML = '<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>reading the team’s state</span></div><span class="x-thinking"><i></i><i></i><i></i></span></div>';
+  u.style.marginTop = '16px'; box.append(l); l.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  setTimeout(() => { l.querySelector('.x-tx').innerHTML = '<div class="x-who"><b>Lead</b><span>replied in 4 s</span></div><p></p>'; l.querySelector('p').textContent = ANSWERS[q] ?? 'The lead answers from what every agent is doing right now.'; }, 1400);
+  document.getElementById('input').value = '';
+}
+document.getElementById('thread').scrollTop = 1e9;
+</script>
+</body>
+</html>

@@ -153,7 +153,7 @@ export class Swarm {
       this.emit({ kind: 'agent.log', runId: run.id, agentId: id, logKind: kind, text });
       // what the director's check-ins read: the latest words, the latest command, and how long it has only been waiting
       rec.lastAt = Date.now();
-      if (kind === 'text') { rec.said = String(text); rec.saidAt = Date.now(); }
+      if (kind === 'text') { const words = String(text).replace(/^\s*Plan:\s*\n(?:\s*[-*]\s*\[[ xX]\].*(?:\n|$))+/gm, '').trim(); if (words) { rec.said = words; rec.saidAt = Date.now(); } }
       if (kind === 'tool') {
         rec.cmd = String(text);
         const waiting = /^(sleep\b|for i in .*sleep|while .*sleep)/.test(rec.cmd);
