@@ -3,7 +3,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const token = new URLSearchParams(location.search).get('t') ?? '';
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
-const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const ago = (t) => { if (!t) return ''; const s = (Date.now() - t) / 1000; return s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : s < 86400 * 30 ? `${Math.floor(s / 86400)}d` : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }); };
 const dur = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; };
 const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n ?? 0));
@@ -13,18 +13,24 @@ const RCOLOR = (r) => `var(--role-${r})`;
 const ROLE_LABEL = { director: 'Director', lead: 'Lead', researcher: 'Researcher', engineer: 'Engineer', reviewer: 'Reviewer' };
 const base = (p) => String(p ?? '').replace(/\/+$/, '').split('/').pop() || p;
 const dirOf = (root) => (root ? String(root).replace(/\/\.ratchet\/runs\/[^/]+\/?$/, '') : null);
+/** Below this width the chat list is a drawer over the page. */
+const DRAWER = matchMedia('(max-width: 860px)');
 const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const stored = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 
 const S = {
   hellos: 0, settings: {}, modes: [], accounts: new Map(), runs: new Map(), order: [],
-  current: localStorage.getItem('ratchet.org.current') || null, ticket: null, tab: 'board', panel: false,
+  current: localStorage.getItem('ratchet.org.current') || null,
+  view: null, // 'progress' | 'chat' | 'activity' (null = smart default per run)
+  actFilter: 'all', actStream: '',
+  openStreams: new Set(), // inline-expanded workstreams in Overview
+  pendingMsg: null, // optimistic user message while awaiting server echo
+  ticket: null, agent: null, attemptIdx: null, tab: 'inspect', panel: false, panelHistory: [],
   roster: null, rosterDraft: null, roles: {}, harnesses: [],
   logins: {}, dialog: null,
   files: new Map(), fopen: new Set(['']), ftabs: [], factive: null, fcache: new Map(),
   openGroups: new Set(), toastT: null,
-  spaces: [], filesShut: stored('ratchet.org.filesShut', false),
-  tree: new Map(), // explicit expand/collapse per swarm-tree node; otherwise live nodes open, finished ones fold
+  spaces: [], sidebarShut: DRAWER.matches || stored('ratchet.org.sidebarShut', false),
 };
 
 function blankRun(id) {
@@ -50,7 +56,7 @@ function onEvent(e) {
     case 'org.target': run(e.runId).target = e.target; break;
     case 'org.ledger': run(e.runId).ledger = e.ledger; break;
     case 'agent.where': { const a = run(e.runId).agents.get(e.agentId); if (a) a.where = e.where; break; }
-    case 'org.chat': { const r = run(e.runId); r.org = true; r.kind = 'org'; if (!r.chat.some((c) => c.id === e.entry.id && c.t === e.entry.t)) r.chat.push(e.entry); break; }
+    case 'org.chat': { const r = run(e.runId); r.org = true; r.kind = 'org'; if (!r.chat.some((c) => c.id === e.entry.id && c.t === e.entry.t)) r.chat.push(e.entry); if (e.entry.from === 'user' && S.pendingMsg?.runId === e.runId) S.pendingMsg = null; break; }
     case 'org.msg': run(e.runId).msgs.push(e.msg); break;
     case 'org.ticket': run(e.runId).tickets.set(e.ticket.id, e.ticket); break;
     case 'org.stream': run(e.runId).streams.set(e.stream.id, e.stream); break;
@@ -111,7 +117,7 @@ function alertOf(e) {
   const goal = (id) => { const r = S.runs.get(id); return String(r?.title || r?.goal || r?.task || '').split('\n')[0].slice(0, 80); };
   if (e.kind === 'org.approval' && e.pending) return ['Approval needed', `${goal(e.runId)}: ${e.card?.text ?? 'the director is waiting for you'}`];
   if (e.kind === 'run.end' && ['done', 'failed'].includes(e.status) && e.note !== 'answered' && S.runs.get(e.runId)?.org) return [e.status === 'done' ? 'Chat finished' : 'Chat stopped on an error', goal(e.runId)];
-  if (e.kind === 'pool.wait') return ['Every account is limited', `Work waits until ${new Date(e.until).toLocaleTimeString()}.`];
+  if (e.kind === 'pool.wait') return ['Every account is limited', `Work waits until ${clock(e.until)}.`];
   return null;
 }
 function notifyOf(e) {
@@ -125,7 +131,7 @@ function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(token)}`);
   es.onopen = () => { const c = $('#conn'); c.textContent = ''; c.title = 'Connected'; c.className = 'chip ok'; };
   es.onerror = () => { const c = $('#conn'); c.textContent = 'Reconnecting'; c.className = 'chip bad'; };
-  es.onmessage = (m) => { try { const e = JSON.parse(m.data); onEvent(e); notifyOf(e); } catch (err) { console.error(err); } };
+  es.onmessage = (m) => { try { const e = JSON.parse(m.data); if (e.kind === 'batch') { for (const x of e.events) onEvent(x); return; } onEvent(e); notifyOf(e); } catch (err) { console.error(err); } };
 }
 
 // ---------- api ----------
@@ -175,19 +181,80 @@ function md(src, tickets) {
 // ---------- render ----------
 function render() {
   const r = cur();
-  // one shared animation phase, so pulsing dots and shimmering text do not restart on every re-render
-  document.documentElement.style.setProperty('--phase', `-${Math.round(performance.now() % 1800)}ms`);
   document.body.classList.toggle('busy', [...S.runs.values()].some((x) => x.status === 'running'));
   document.body.classList.toggle('rp', S.panel);
+  document.body.classList.toggle('sidebar-shut', S.sidebarShut);
   $('#mockChip').hidden = !S.settings.mock;
   const ws = S.spaces.find((w) => w.dir === S.settings.dir);
   $('#wsBtn').innerHTML = `<span class="ic">${IC.grid}</span><span class="nm">${esc(ws?.name ?? base(S.settings.dir) ?? '')}</span><span class="cv">${IC.down}</span>`;
   $('#wsBtn').title = `${S.settings.dir ?? ''} · switch workspace`;
-  const m = $('#meters');
-  m.innerHTML = r ? `<div><dt>Agents</dt><dd>${[...r.agents.values()].filter((a) => a.status === 'running').length} live / ${r.agents.size}</dd></div><div><dt>Tokens</dt><dd>${fmtTok((r.usage.tokens ?? 0) + [...r.agents.values()].reduce((n, a) => n + (a.status === 'running' ? a.live ?? 0 : 0), 0))}</dd></div><div><dt>Cost</dt><dd>$${(r.usage.cost ?? 0).toFixed(2)}</dd></div>` : '';
-  for (const b of document.querySelectorAll('[data-open]')) b.setAttribute('aria-pressed', String(S.panel && S.tab === b.dataset.open));
+  renderHarnessMeters();
+  renderOrgStatusPill(r);
   renderChatTree(); renderRunbar(); renderThread(); renderComposer();
-  if (S.panel) { renderTabs(); renderPanel(); }
+  if (S.panel) { renderPanelHeader(); renderPanel(); }
+}
+
+/** Per-harness live capacity meters right in the top bar; 1 click opens the full Harness Usage inspector. */
+function harnessSummary() {
+  const byH = new Map();
+  for (const a of S.accounts.values()) {
+    if (!byH.has(a.harness)) byH.set(a.harness, []);
+    byH.get(a.harness).push(a);
+  }
+  const order = ['claude', 'codex', 'antigravity', 'opencode', 'gemini'];
+  return [...byH.entries()].sort((a, b) => (order.indexOf(a[0]) + 99) % 100 - (order.indexOf(b[0]) + 99) % 100).map(([hn, accts]) => {
+    const enabled = accts.filter((a) => a.enabled !== false);
+    const ready = enabled.filter((a) => a.authed !== false && !(a.status === 'limited' && a.limitedUntil > Date.now()));
+    const limited = enabled.filter((a) => a.status === 'limited' && a.limitedUntil > Date.now());
+    const load = enabled.reduce((n, a) => n + (a.load || 0), 0);
+    const tokens = accts.reduce((n, a) => n + (a.usage?.tokens || 0), 0);
+    const cost = accts.reduce((n, a) => n + (a.usage?.cost || 0), 0);
+    const quotas = enabled.map((a) => a.quota?.used).filter((u) => typeof u === 'number');
+    const avgUsed = quotas.length ? quotas.reduce((s, u) => s + u, 0) / quotas.length : null;
+    const free = enabled.some((a) => a.quota?.free);
+    return { hn, accts, enabled, ready, limited, load, tokens, cost, avgUsed, free };
+  });
+}
+
+function renderHarnessMeters() {
+  const el = $('#harnessMeters');
+  if (!el) return;
+  const list = harnessSummary();
+  if (!list.length) { el.hidden = true; return; }
+  el.hidden = false;
+  el.setAttribute('aria-pressed', String(S.panel && S.tab === 'usage'));
+  el.innerHTML = list.map((g) => {
+    const pct = g.avgUsed != null ? Math.max(0, Math.min(100, Math.round(g.avgUsed * 100))) : null;
+    const off = g.enabled.length === 0;
+    const hot = !off && g.limited.length === g.enabled.length;
+    const warm = !off && !hot && ((pct != null && pct >= 75) || g.limited.length > 0);
+    const cls = off ? 'off' : hot ? 'hot' : warm ? 'warm' : '';
+    const meter = off
+      ? '<span class="hm-v">off</span>'
+      : pct != null
+        ? `<span class="hm-bar"><i style="width:${pct}%"></i></span><span class="hm-v">${pct}%</span>`
+        : g.free
+          ? '<span class="hm-v">free</span>'
+          : `<span class="hm-v">${g.ready.length}/${g.enabled.length}</span>`;
+    return `<span class="hm-item ${cls}" data-harness="${esc(g.hn)}"><i class="hm-dot" style="background:${HCOLOR(g.hn)}"></i><span class="hm-n">${esc(short(g.hn))}</span>${meter}${g.load ? `<span class="hm-run">${g.load}</span>` : ''}</span>`;
+  }).join('');
+}
+
+function renderOrgStatusPill(r) {
+  const btn = $('#orgStatusBtn');
+  const limited = [...S.accounts.values()].filter((a) => a.enabled !== false && a.status === 'limited' && a.limitedUntil > Date.now()).length;
+  const live = r ? [...r.agents.values()].filter((a) => a.status === 'running').length : [...S.runs.values()].reduce((n, x) => n + [...x.agents.values()].filter((a) => a.status === 'running').length, 0);
+  const cost = r ? (r.usage.cost ?? 0) : 0;
+  const warn = limited > 0;
+  btn.className = `status-pill${warn ? ' warn' : ''}`;
+  const label = warn
+    ? `${limited} limited`
+    : live > 0
+      ? `${live} active${cost > 0 ? ` · $${cost.toFixed(2)}` : ''}`
+      : r && cost > 0
+        ? `$${cost.toFixed(2)}`
+        : 'Menu';
+  btn.innerHTML = `<span class="sdot${warn ? ' warn' : live > 0 ? ' live' : ''}"></span><span>${esc(label)}</span>${IC.down}`;
 }
 
 // ---------- workspaces (top switcher) and the current workspace's chats with their swarms ----------
@@ -236,6 +303,9 @@ const IC = {
   open: I('<path d="M2 5V3.5C2 2.7 2.7 2 3.5 2h3l1.5 1.5h4.5c.8 0 1.5.7 1.5 1.5V6M1.5 7h13l-1.3 6.2c-.1.5-.5.8-1 .8H3.8c-.5 0-.9-.3-1-.8L1.5 7z"/>'),
   term: I('<path d="M3 5l3 3-3 3M8 11h5"/>'),
   at: I('<circle cx="8" cy="8" r="2.6"/><path d="M10.6 8v1.2a1.9 1.9 0 003.8 0V8a6.4 6.4 0 10-2.5 5.1"/>'),
+  sidebar: I('<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M6 2.5v11"/>'),
+  sliders: I('<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="var(--panel)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--panel)"/><circle cx="7" cy="11.5" r="1.4" fill="var(--panel)"/>'),
+  backArrow: I('<path d="M10 3.5L5.5 8 10 12.5"/>'),
 };
 /** A quick file finder: inserts @path into the message so the director knows which files you mean. */
 async function openFilePick(anchor) {
@@ -298,27 +368,18 @@ function wsMenu() {
 }
 
 function select(id) {
-  S.current = id; S.ticket = null; S.jump = true;
+  S.current = id; S.ticket = null; S.agent = null; S.attemptIdx = null;
+  S.view = null; S.actFilter = 'all'; S.actStream = ''; S.jump = true;
   if (id) localStorage.setItem('ratchet.org.current', id); else localStorage.removeItem('ratchet.org.current');
   schedule();
 }
 
 const STATUS_ORDER = { working: 0, rework: 1, review: 2, paused: 3, waiting: 3, queued: 4, accepted: 5, blocked: 6, rejected: 7, failed: 8, dropped: 9 };
-const isOpen = (key, dflt) => (S.tree.has(key) ? S.tree.get(key) : dflt);
-function treeNode(key, open, headHtml, onHead, kids, cls = '') {
-  const wrap = h('div', `node${open ? '' : ' shut'} ${cls}`);
-  const head = h('div', 'nrow');
-  const car = h('button', 'car', kids ? IC.chev : ''); car.type = 'button'; if (kids) car.setAttribute('aria-label', open ? 'Collapse' : 'Expand'); else car.tabIndex = -1;
-  car.onclick = (e) => { e.stopPropagation(); if (kids) { S.tree.set(key, !open); schedule(); } };
-  const main = h('button', 'nmain', headHtml); main.type = 'button'; main.onclick = onHead;
-  head.append(car, main); wrap.append(head);
-  if (kids && open) { const k = h('div', 'kids'); kids(k); wrap.append(k); }
-  return wrap;
-}
-/** The chat list of the current workspace; each chat opens into its swarm: workstreams, tickets, live agents. */
+
+/** Clean, flat list of chats in the current workspace (no 4-level swarm tree clutter). */
 function renderChatTree() {
   const box = $('#chatTree');
-  if (box.querySelector('input.ren')) return; // keep a rename in progress; the tree redraws when it ends
+  if (box.querySelector('input.ren')) return;
   box.innerHTML = '';
   const chats = chatsOf(S.settings.dir);
   if (!chats.length) { box.append(h('div', 'empty', 'No chats in this workspace yet.')); return; }
@@ -326,21 +387,24 @@ function renderChatTree() {
     const r = S.runs.get(c.id);
     const on = c.id === S.current;
     const live = c.status === 'running';
-    const node = treeNode(`c:${c.id}`, isOpen(`c:${c.id}`, on || live), `${glyph(c.status ?? 'idle', true)}${c.pinned ? `<span class="pinned" title="Pinned">${IC.pin}</span>` : ''}<span class="t">${esc(String(c.title).split('\n')[0])}</span><span class="n">${live ? '' : ago(c.t)}</span>`, () => select(c.id), r?.org ? (k) => swarmKids(r, k) : null, `chat${on ? ' on' : ''}`);
-    const head = node.querySelector('.nrow');
-    head.title = String(c.goal ?? c.title).slice(0, 400);
-    head.querySelector('.nmain').ondblclick = (e) => { e.preventDefault(); renameChat(c, head); };
-    head.oncontextmenu = (e) => { e.preventDefault(); chatMenu(c, head, e); };
+    const needsN = r ? openNeeds(r).length + (r.approval ? 1 : 0) : 0;
+    const row = h('div', `chat-row${on ? ' on' : ''}`);
+    row.title = String(c.goal ?? c.title).slice(0, 400);
+    const main = h('button', 'chat-main', `${glyph(c.status ?? 'idle')}${c.pinned ? `<span class="pinned" title="Pinned">${IC.pin}</span>` : ''}<span class="t">${esc(String(c.title).split('\n')[0])}</span>${needsN ? `<span class="nbadge" title="${needsN} needs your decision">${needsN}</span>` : `<span class="n">${live ? '' : ago(c.t)}</span>`}`);
+    main.type = 'button';
+    main.onclick = () => select(c.id);
+    main.ondblclick = (e) => { e.preventDefault(); renameChat(c, row); };
+    row.oncontextmenu = (e) => { e.preventDefault(); chatMenu(c, row, e); };
     const mb = h('button', 'nmore', IC.more); mb.type = 'button'; mb.title = 'Chat options'; mb.setAttribute('aria-label', 'Chat options');
-    mb.onclick = (e) => { e.stopPropagation(); chatMenu(c, head); };
-    head.append(mb);
-    if (S.renaming === c.id) queueMicrotask(() => renameChat(c, head));
-    box.append(node);
+    mb.onclick = (e) => { e.stopPropagation(); chatMenu(c, row); };
+    row.append(main, mb);
+    if (S.renaming === c.id) queueMicrotask(() => renameChat(c, row));
+    box.append(row);
   }
 }
 async function chatAct(id, body) { try { await call('POST', '/api/org/chat', { runId: id, ...body }); return true; } catch (e) { toast(e.message); return false; } }
 function renameChat(c, head) {
-  const main = head.querySelector('.nmain .t'); if (!main || head.querySelector('input.ren')) return;
+  const main = head.querySelector('.chat-main .t'); if (!main || head.querySelector('input.ren')) return;
   S.renaming = null;
   const inp = h('input', 'ren'); inp.value = String(c.title).split('\n')[0]; inp.spellcheck = false; inp.maxLength = 200;
   main.replaceWith(inp); inp.focus(); inp.select();
@@ -349,7 +413,7 @@ function renameChat(c, head) {
     if (done) return; done = true;
     const v = inp.value.trim();
     const label = h('span', 't', esc(save && v ? v : String(c.title).split('\n')[0]));
-    inp.replaceWith(label); // the tree only redraws once no rename box is open
+    inp.replaceWith(label);
     if (save && v !== String(c.title).split('\n')[0]) await chatAct(c.id, { action: 'rename', title: v === String(c.goal).split('\n')[0] ? '' : v });
     schedule();
   };
@@ -364,81 +428,75 @@ function chatMenu(c, head, at) {
   item(IC.pen, 'Rename', () => { m.remove(); renameChat(c, head); });
   item(IC.pin, c.pinned ? 'Unpin' : 'Pin to top', () => { m.remove(); chatAct(c.id, { action: 'pin', pinned: !c.pinned }); });
   item(IC.dup, 'Duplicate', async () => { m.remove(); select(null); $('#input').value = c.goal ?? c.title; autosize(); $('#input').focus(); });
-  item(IC.copy, 'Copy goal', () => { m.remove(); navigator.clipboard?.writeText(c.goal ?? c.title).then(() => toast('Copied')); });
+  item(IC.copy, 'Copy goal', () => { m.remove(); navigator.clipboard?.writeText(c.goal ?? c.title).then(() => toast('Copied', false)); });
   if (c.status === 'running') item(IC.x, 'Stop', () => { m.remove(); call('POST', '/api/org/stop', { runId: c.id }).catch((e) => toast(e.message)); });
   m.append(h('div', 'msep'));
   let armed = false;
   item(IC.trash, 'Delete', async (b) => {
     if (!armed) { armed = true; b.querySelector('.nm').textContent = c.status === 'running' ? 'Stop and delete for good?' : 'Delete for good?'; b.classList.add('arm'); return; }
     m.remove();
-    if (await chatAct(c.id, { action: 'delete' })) toast('Chat deleted');
+    if (await chatAct(c.id, { action: 'delete' })) toast('Chat deleted', false);
   }, 'danger');
   document.body.append(m);
   const r = at ? { left: at.clientX, bottom: at.clientY } : head.querySelector('.nmore').getBoundingClientRect();
-  m.style.left = `${Math.min(r.left, window.innerWidth - 260)}px`; m.style.top = `${Math.min(r.bottom + 4, window.innerHeight - m.offsetHeight - 8)}px`;
+  m.style.left = `${Math.min(r.left, window.innerWidth - 250)}px`; m.style.top = `${Math.min(r.bottom + 4, window.innerHeight - m.offsetHeight - 8)}px`;
   setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('pointerdown', off); } }), 0);
   m.onkeydown = (e) => { if (e.key === 'Escape') m.remove(); };
 }
-function swarmKids(r, k) {
-  const agents = [...r.agents.values()];
-  const liveDir = agents.filter((a) => a.role === 'director' && a.status === 'running').at(-1);
-  if (liveDir) k.append(leaf(liveDir, liveDir.title ?? 'Director'));
-  if (!r.streams.size) { if (r.status === 'running' && !liveDir) k.append(h('div', 'empty shimmer', 'Planning…')); return; }
-  const ts = [...r.tickets.values()];
-  for (const s of r.streams.values()) {
-    const sts = ts.filter((t) => t.stream === s.id).sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9) || a.id.localeCompare(b.id, undefined, { numeric: true }));
-    const active = r.status === 'running' && (sts.some((t) => ['working', 'review', 'rework'].includes(t.status)) || s.status === 'planning');
-    const key = `s:${r.id}:${s.id}`;
-    k.append(treeNode(key, isOpen(key, active), `${glyph(shown(r, s.status === 'complete' ? 'accepted' : s.status === 'planning' || s.status === 'active' ? 'working' : s.status))}<span class="t">${esc(s.title)}</span><span class="n">${sts.length ? `${sts.filter((t) => t.status === 'accepted').length}/${sts.length}` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openPanel('board', () => { S.streamFocus = s.id; }); }, (kk) => {
-      for (const t of sts) {
-        const ag = agents.filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running');
-        const tk = `t:${r.id}:${t.id}`;
-        kk.append(treeNode(tk, isOpen(tk, ag.length > 0), `${glyph(shown(r, t.status))}<span class="t${S.ticket === t.id ? ' sel' : ''}">${esc(t.title)}</span><span class="n">${t.attempts?.length > 1 ? `×${t.attempts.length} ` : ''}${t.score != null ? `${t.score}/10` : ''}</span>`, () => { if (r.id !== S.current) select(r.id); openTicket(t.id); }, ag.length ? (k3) => { for (const a of ag) k3.append(leaf(a)); } : null));
-      }
-      for (const a of agents.filter((x) => (x.id === `lead.${s.id}` || x.id.startsWith(`lead.${s.id}.`)) && x.status === 'running')) kk.append(leaf(a, a.id.includes('review') ? 'Lead reviewing' : 'Lead writing tickets'));
-      if (!sts.length && s.status !== 'planning') kk.append(h('div', 'empty', 'No tickets'));
-    }));
+
+function openPanel(tab, before, pushHistory = true) {
+  if (pushHistory && S.panel && S.tab !== tab) S.panelHistory.push({ tab: S.tab, ticket: S.ticket, agent: S.agent, streamFocus: S.streamFocus, factive: S.factive });
+  if (S.panelHistory.length > 12) S.panelHistory.shift();
+  before?.(); S.tab = tab; S.panel = true;
+  if (tab === 'team' && !S.roster) loadRoster();
+  if (tab === 'files' && !S.files.has('')) loadDir('');
+  schedule();
+}
+function closePanel() { S.panel = false; S.panelHistory = []; schedule(); }
+function backPanel() {
+  const prev = S.panelHistory.pop();
+  if (!prev) return closePanel();
+  Object.assign(S, prev); S.panel = true; schedule();
+}
+function openTicket(id, attemptNum = null) {
+  openPanel('inspect', () => { S.ticket = id; S.agent = null; S.attemptIdx = attemptNum; S.agentFollow = true; });
+}
+function openAgent(id) {
+  const r = cur();
+  const m = /^(T\d+)\.(a|r)(\d+)/.exec(id ?? '');
+  if (m && r?.tickets.has(m[1])) {
+    openPanel('inspect', () => { S.ticket = m[1]; S.agent = id; S.attemptIdx = Number(m[3]); S.agentFollow = true; });
+  } else {
+    openPanel('inspect', () => { S.ticket = null; S.agent = id; S.attemptIdx = null; S.agentFollow = true; });
   }
 }
-function leaf(a, label) {
-  const last = a.logs.filter((l) => l.k === 'tool' || (l.k === 'text' && prose(l.x))).at(-1); const lastX = last?.k === 'text' ? firstSentence(last.x, 120) : last ? readable(last.x).text : '';
-  const b = h('div', 'leaf', `<span class="t"><span class="role">${esc(label ?? `${ROLE_LABEL[a.role] ?? a.role}${/\.r\d/.test(a.id) ? ' reviewing' : ''}`)}</span>${a.account ? `<span class="acct">${esc(a.account.replace(/~$/, ''))}</span>` : ''}</span><span class="n" data-since="${a.status === 'running' ? a.t : ''}">${dur((a.t1 ?? Date.now()) - a.t)}</span>${lastX ? `<span class="now">${esc(String(lastX).split('\n')[0].slice(0, 120))}</span>` : ''}`);
-  b.title = `${a.id} · ${a.title ?? ''} (click for its live log)`;
-  b.classList.add('click'); b.onclick = (ev) => { ev.stopPropagation(); openAgent(a.id); };
-  return b;
-}
-function openPanel(tab, before) { before?.(); S.tab = tab; S.panel = true; if (tab === 'team' && !S.roster) loadRoster(); schedule(); }
-function closePanel() { S.panel = false; schedule(); }
-function openTicket(id) { S.ticket = id; openPanel('ticket'); }
-function openAgent(id) { S.agent = id; S.agentFollow = true; openPanel('agent'); }
+
+const hasResearchState = (r) => !!(r && (r.streams.size || r.tickets.size || r.ledger?.milestones?.length || r.target || openNeeds(r).length || r.approval));
+const activeView = (r) => (!r ? 'chat' : S.view ?? (hasResearchState(r) ? 'progress' : 'chat'));
+const isLeadAnswering = (r) => !!(r && [...r.agents.values()].some((a) => a.status === 'running' && /^(chat\d+|desk)/.test(a.id)));
 
 function renderRunbar() {
   const r = cur(); const bar = $('#runbar');
   bar.hidden = !r;
-  if (!r) { $('#goal').hidden = true; return; }
-  const live = r.status === 'running';
-  $('#chatTitle').textContent = (r.title || r.goal || r.task).split('\n')[0];
-  $('#chatTitle').ondblclick = () => { const head = [...document.querySelectorAll('#chatTree .chat.on > .nrow')][0]; const c = chatsOf(S.settings.dir).find((x) => x.id === r.id); if (head && c) renameChat(c, head); };
+  $('#stopBtn').hidden = !r || r.status !== 'running';
+  $('#resumeBtn').hidden = !r || !(['interrupted', 'stopped'].includes(r.status) && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)));
+  if (!r) return;
+  const title = (r.title || r.goal || r.task).split('\n')[0];
+  $('#chatTitle').textContent = title;
+  $('#chatTitle').ondblclick = () => { const head = $('#chatTree .chat-row.on'); const c = chatsOf(S.settings.dir).find((x) => x.id === r.id); if (head && c) renameChat(c, head); };
   $('#chatTitle').title = r.goal ?? r.task;
-  const ms = milestonesOf(r);
-  const needs = openNeeds(r);
-  // while there is nothing to count yet, say what the lead is doing; once there is, the chips say it
-  $('#phaseText').textContent = r.approval ? 'Waiting for your approval' : live && !ms.length ? (r.phaseText ?? 'Working') : !live ? `${r.status[0].toUpperCase()}${r.status.slice(1)}` : '';
-  $('#phaseText').className = `x-phase${live && !ms.length && !r.approval ? ' shimmer' : ''}`;
-  const chips = $('#chips'); chips.innerHTML = '';
-  if (ms.length) {
-    const b = h('button', `x-chip${S.goalOpen ? ' open' : ''}`, `${ms.filter((m) => m.state === 'done').length} of ${ms.length} milestones${XI.chev}`);
-    b.type = 'button'; b.onclick = () => { S.goalOpen = !S.goalOpen; schedule(); };
-    chips.append(b);
+
+  const v = activeView(r);
+  const needsN = openNeeds(r).length + (r.approval ? 1 : 0);
+  const evN = activityItems(r).length;
+  const answering = isLeadAnswering(r);
+  for (const b of document.querySelectorAll('#viewSwitch button')) {
+    const k = b.dataset.view;
+    b.setAttribute('aria-selected', String(k === v));
+    if (k === 'progress') b.innerHTML = `Overview${needsN ? `<span class="vbadge warn">${needsN}</span>` : ''}`;
+    else if (k === 'chat') b.innerHTML = `Chat${answering ? '<span class="vbadge acc">…</span>' : ''}`;
+    else if (k === 'activity') b.innerHTML = `Log${evN ? `<span class="vbadge">${evN}</span>` : ''}`;
   }
-  if (needs.length) {
-    const b = h('button', 'x-chip warn', `${needs.length} need${needs.length === 1 ? 's' : ''} you`); b.type = 'button';
-    b.onclick = () => document.querySelector('.x-needs:not(.answered)')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    chips.append(b);
-  }
-  $('#stopBtn').hidden = !live;
-  $('#resumeBtn').hidden = !(['interrupted', 'stopped'].includes(r.status) && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)));
-  renderGoal(r, ms);
 }
 
 /** The lead's milestones toward the goal; before its first ledger, the current workstreams stand in. */
@@ -761,16 +819,20 @@ function liveBlock(r) {
 const SUGGEST = ['Find and fix the failing tests', 'Review this codebase and list the riskiest parts', 'Research how to make this faster, then do it', 'Write a test suite for the core module'];
 function renderThread() {
   const box = $('#thread'); const r = cur(); const center = $('#center');
+  const prevScroll = box.scrollTop;
   const near = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  const v = activeView(r);
+  const sameView = box.dataset.run === (r?.id ?? '') && box.dataset.view === v;
   center.classList.toggle('fresh', !r);
   box.innerHTML = '';
+  box.dataset.run = r?.id ?? ''; box.dataset.view = v;
   const below = $('#below'); below.innerHTML = '';
   renderNow(r);
   if (!r) {
     const hero = h('div', 'hero');
     hero.innerHTML = `<h1>What should the organisation work on?</h1><p>in <b>${esc(base(S.settings.dir))}</b></p>`;
     box.append(hero);
-    const chips = h('div', 'suggest');
+    const chips = h('div', 'fresh-sugg');
     for (const s of SUGGEST) { const b = h('button', '', esc(s)); b.type = 'button'; b.onclick = () => { $('#input').value = s; autosize(); $('#input').focus(); }; chips.append(b); }
     below.append(chips);
     const chart = h('div', 'org-chart');
@@ -780,67 +842,209 @@ function renderThread() {
     $('#jump').hidden = true;
     return;
   }
-  const col = h('div', 'x-col');
-  let day = '';
-  const dayOf = (t) => { const d = new Date(t); const today = new Date(); const y = new Date(Date.now() - 86400000); return d.toDateString() === today.toDateString() ? 'Today' : d.toDateString() === y.toDateString() ? 'Yesterday' : d.toLocaleDateString([], { month: 'short', day: 'numeric' }); };
-  const needsOpen = new Set(openNeeds(r).map((c) => c.id));
-  for (const it of storyOf(r)) {
-    const d = dayOf(it.t);
-    if (d !== day) { day = d; col.append(h('div', 'x-day', `<span>${esc(d)}</span>`)); }
-    col.append(it.el(needsOpen));
+  const wrap = h('div', 'view-wrap');
+  if (v === 'progress') renderProgress(r, wrap);
+  else if (v === 'activity') renderActivity(r, wrap);
+  else renderChat(r, wrap);
+  box.append(wrap);
+
+  if (v === 'chat') {
+    if (near || S.jump || !sameView) { box.scrollTop = box.scrollHeight; S.jump = false; }
+    else box.scrollTop = prevScroll;
+    $('#jump').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  } else {
+    box.scrollTop = sameView ? prevScroll : 0;
+    $('#jump').hidden = true;
   }
-  // the lead is reading the team's state to answer you
-  const lastChat = [...r.chat].sort((a, b) => a.t - b.t).at(-1);
-  const answering = [...r.agents.values()].some((a) => a.status === 'running' && /^chat\d+/.test(a.id));
-  if (lastChat?.from === 'user' && answering) col.append(h('div', 'x-msg', `<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>reading the team’s state</span></div><span class="x-thinking"><i></i><i></i><i></i></span></div>`));
-  if (r.approval) {
-    const card = h('div', 'card');
-    card.innerHTML = `<div class="ch"><b>${r.approval.kind === 'plan' ? 'Approve the plan?' : 'Continue?'}</b></div><div class="md">${md(r.approval.text, r.tickets)}</div>`;
-    const row = h('div', 'acts-row');
-    const ok = h('button', 'btn ok', r.approval.kind === 'plan' ? 'Approve plan' : 'Continue'); ok.type = 'button';
-    ok.onclick = () => call('POST', '/api/org/approve', { runId: r.id, ok: true }).catch((e) => toast(e.message));
-    const no = h('button', 'btn', r.approval.kind === 'plan' ? 'Reply with changes' : 'Stop here'); no.type = 'button';
-    no.onclick = () => { if (r.approval.kind === 'plan') $('#input').focus(); else call('POST', '/api/org/approve', { runId: r.id, ok: false }).catch((e) => toast(e.message)); };
-    row.append(ok, no); card.append(row); col.append(card);
-  }
-  if (r.status !== 'running' && r.endNote && !r.chat.some((c) => c.report)) col.append(h('div', 'endnote', esc(r.endNote)));
-  box.append(col);
-  if (near || S.jump) { box.scrollTop = box.scrollHeight; S.jump = false; }
-  $('#jump').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
 }
 
-const PLAN_RE = /^\s*Plan:\s*\n(?:\s*[-*]\s*\[[ xX]\].*(?:\n|$))+/gm;
-const prose = (x) => String(x ?? '').replace(PLAN_RE, '').trim();
-const firstSentence = (x, max = 240) => { const p = prose(x).replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim(); const m = new RegExp(`^(.{12,${max}}?[.!?])(\\s|$)`).exec(p); return m ? m[1] : p.slice(0, max); };
-const fmtV = (v) => (typeof v !== 'number' ? String(v) : Math.abs(v) >= 100 ? v.toFixed(1).replace(/\.0$/, '') : Math.abs(v) >= 1 ? String(+v.toFixed(2)) : String(+v.toPrecision(3)));
-/**
- * The chat as a story: your messages, the lead's answers, briefings and questions, and one line for each thing that
- * happened (a task accepted, blocked or sent back, a line of work reviewed). Internal bookkeeping is left out.
- */
-function storyOf(r) {
-  const items = [];
-  const chat = [...r.chat].sort((a, b) => a.t - b.t);
-  let lastResume = null;
-  for (const c of chat) {
-    if (c.note && /rejected the model/.test(c.text ?? '')) continue;
-    if (c.checkin && chat.some((x) => x.brief)) continue; // the briefings say it better
-    if (c.note && /^Picking up where we stopped/.test(c.text ?? '')) {
-      if (lastResume && c.t - lastResume.t < 6 * 3600e3 && !chat.some((x) => x.from === 'user' && x.t > lastResume.t && x.t < c.t)) continue;
-      lastResume = c;
-      items.push({ t: c.t, el: () => evRow('loop', 'mute', 'Picked up where it stopped; accepted work stays.', c.t) });
-      continue;
-    }
-    items.push({ t: c.t, el: (open) => chatEl(r, c, open) });
+function approvalEl(r) {
+  const card = h('div', 'approval-box');
+  card.innerHTML = `<div class="ch">${r.approval.kind === 'plan' ? 'Approve the plan?' : 'Continue?'}</div><div class="md">${md(r.approval.text, r.tickets)}</div>`;
+  const row = h('div', 'acts-row');
+  const ok = h('button', 'btn ok', r.approval.kind === 'plan' ? 'Approve plan' : 'Continue'); ok.type = 'button';
+  ok.onclick = () => call('POST', '/api/org/approve', { runId: r.id, ok: true }).catch((e) => toast(e.message));
+  const no = h('button', 'btn', r.approval.kind === 'plan' ? 'Reply with changes' : 'Stop here'); no.type = 'button';
+  no.onclick = () => { if (r.approval.kind === 'plan') { S.view = 'chat'; schedule(); $('#input').focus(); } else call('POST', '/api/org/approve', { runId: r.id, ok: false }).catch((e) => toast(e.message)); };
+  row.append(ok, no); card.append(row);
+  return card;
+}
+
+/** VIEW 1: PROGRESS — Research state at a glance: Needs You, Goal/Metric, Milestones/Workstreams, Living Knowledge Ledger. */
+function renderProgress(r, wrap) {
+  const needs = openNeeds(r);
+  const openSet = new Set(needs.map((c) => c.id));
+  if (needs.length || r.approval) {
+    const sec = h('section', 'p-sect');
+    sec.append(h('div', 'p-sh', `<span>Needs your decision</span><span class="sub">${needs.length + (r.approval ? 1 : 0)} open</span>`));
+    if (r.approval) sec.append(approvalEl(r));
+    for (const c of needs) sec.append(chatEl(r, c, openSet));
+    wrap.append(sec);
   }
+
+  // Goal & Metric Strip
+  const tg = r.target;
+  if (tg && (tg.goal != null || tg.start != null || tg.best != null)) {
+    const better = tg.better === 'lower' ? -1 : 1;
+    const allRes = [...r.tickets.values()].flatMap((t) => (t.attempts ?? []).flatMap((a) => (a.results ?? []).map((x) => ({ ...x, t }))));
+    const accRes = allRes.filter((x) => x.t.status === 'accepted').sort((a, b) => better * (b.value - a.value));
+    const bestVal = tg.best?.value ?? accRes[0]?.value ?? tg.start;
+    const pct = tg.start != null && tg.goal != null && bestVal != null && tg.goal !== tg.start ? Math.max(0, Math.min(1, (bestVal - tg.start) / (tg.goal - tg.start))) : 0;
+    const strip = h('div', 'metric-strip');
+    strip.innerHTML = `<div class="metric-top"><span class="metric-name">${esc(tg.metric || 'Target metric')}</span><div class="metric-nums"><span>Start<b>${tg.start != null ? fmtV(tg.start) : '—'}</b></span><span class="best">Best<b>${bestVal != null ? fmtV(bestVal) : '—'}</b></span><span>Target<b>${tg.goal != null ? fmtV(tg.goal) : '—'}</b></span></div></div><div class="x-bar"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>`;
+    if (accRes.length) {
+      const wins = h('div', 'metric-wins');
+      for (const x of accRes.slice(0, 5)) {
+        const baseV = x.baseline ?? tg.start;
+        const dv = baseV != null ? x.value - baseV : null;
+        const row = h('button', 'mwin', `<span class="mw-t">${esc(x.what || x.t.title)}</span><span class="x-tag">${esc(x.t.id)}</span><span class="mw-v">${fmtV(x.value)}</span><span class="mw-d ${dv == null ? '' : better * dv > 0 ? 'up' : better * dv < 0 ? 'down' : ''}">${dv == null ? '' : `${dv > 0 ? '+' : ''}${fmtV(dv)}`}</span>`);
+        row.type = 'button'; row.onclick = () => openTicket(x.t.id);
+        wins.append(row);
+      }
+      strip.append(wins);
+    }
+    wrap.append(strip);
+  }
+
+  // Workstreams & Milestones (expandable inline to see each workstream's tickets immediately)
+  const ms = milestonesOf(r);
+  const streams = [...r.streams.values()];
+  const icon = { done: XI.check, working: XI.loop, blocked: XI.alert, todo: XI.dot };
+  const label = (m) => (m.state === 'done' ? 'Done' : m.state === 'blocked' ? 'Blocked' : m.state === 'working' ? 'Working' : 'Not started');
+  const msSec = h('section', 'p-sect');
+  const doneN = ms.filter((m) => m.state === 'done').length;
+  msSec.append(h('div', 'p-sh', `<span>Workstreams & milestones</span><span class="sub">${ms.length ? `${doneN} of ${ms.length} done` : esc(r.phaseText || 'Planning…')}</span>`));
+  if (ms.length) {
+    const list = h('div', 'ms-list');
+    ms.forEach((m, idx) => {
+      const st = streams.find((s) => s.title === m.title) ?? streams[idx];
+      const stTickets = st ? [...r.tickets.values()].filter((t) => t.stream === st.id).sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9) || a.id.localeCompare(b.id, undefined, { numeric: true })) : [];
+      const expanded = st && S.openStreams.has(st.id);
+      const item = h('div', `ms-item${expanded ? ' open' : ''}`);
+      const row = h('div', `x-ms ${m.state}${stTickets.length ? ' click' : ''}`, `<span class="x-g">${icon[m.state] ?? XI.dot}</span><div class="x-tx"><div class="x-mt"><span>${esc(m.title)}</span><span class="x-st">${label(m)}${stTickets.length ? ` · ${stTickets.filter((t) => t.status === 'accepted').length}/${stTickets.length}` : ''}</span>${stTickets.length ? `<span class="ms-car">${IC.chev}</span>` : ''}</div>${m.detail ? `<div class="x-md">${esc(m.detail)}</div>` : ''}${m.why ? `<div class="x-why">Lead: ${esc(m.why)}</div>` : ''}</div>`);
+      if (stTickets.length) {
+        row.title = expanded ? 'Hide tasks' : 'Show tasks in this workstream';
+        row.onclick = () => { if (S.openStreams.has(st.id)) S.openStreams.delete(st.id); else S.openStreams.add(st.id); schedule(); };
+      }
+      item.append(row);
+      if (expanded && stTickets.length) {
+        const sub = h('div', 'ms-tickets');
+        for (const t of stTickets) {
+          const last = t.attempts?.at(-1);
+          const liveAg = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running').at(-1);
+          const res = (last?.results ?? []).slice(0, 1).map((x) => `${x.baseline != null ? `${fmtV(x.baseline)} → ` : ''}${fmtV(x.value)}`).join('');
+          const tr = h('button', 'ms-trow', `${glyph(shown(r, t.status))}<span class="ms-tid">${esc(t.id)}</span><span class="ms-tt">${esc(t.title)}</span>${res ? `<span class="x-num">${esc(res)}</span>` : ''}${liveAg ? `<span class="x-tag acc">${esc(HSHORT[liveAg.harness] ?? liveAg.harness ?? 'live')}</span>` : `<span class="ms-tst">${esc(t.status)}${t.score != null ? ` · ${t.score}/10` : ''}</span>`}`);
+          tr.type = 'button'; tr.onclick = () => openTicket(t.id);
+          sub.append(tr);
+        }
+        item.append(sub);
+      }
+      list.append(item);
+    });
+    msSec.append(list);
+  } else {
+    msSec.append(h('div', 'empty', r.status === 'running' ? 'The lead is planning the workstreams. Ask anything below.' : 'No workstreams yet.'));
+  }
+  wrap.append(msSec);
+
+  // Living Knowledge Ledger (Confirmed / Ruled Out / Still Open)
+  const L = r.ledger;
+  const known = L?.known?.length ? L.known : [...r.tickets.values()].filter((t) => t.status === 'accepted').slice(-6).map((t) => {
+    const last = t.attempts?.at(-1);
+    const res = (last?.results ?? []).slice(0, 1).map((x) => `${x.what || x.metric}: ${x.baseline != null ? `${fmtV(x.baseline)} → ` : ''}${fmtV(x.value)}`).join('');
+    return `${t.id} ${t.title}${res ? ` (${res})` : ''}`;
+  });
+  const ruledOut = L?.ruledOut?.length ? L.ruledOut : [...r.tickets.values()].filter((t) => ['rejected', 'failed'].includes(t.status)).slice(-6).map((t) => `${t.id} ${t.title}${t.note ? ` — ${firstSentence(t.note, 90)}` : ''}`);
+  const stillOpen = L?.open?.length ? L.open : [...r.tickets.values()].filter((t) => ['blocked', 'working', 'rework', 'review'].includes(t.status)).slice(0, 6).map((t) => `${t.id} ${t.title} (${t.status})`);
+  if (known.length || ruledOut.length || stillOpen.length) {
+    const ledSec = h('section', 'p-sect');
+    ledSec.append(h('div', 'p-sh', `<span>Knowledge ledger</span>${L?.t ? `<span class="sub">Updated ${clock(L.t)}</span>` : '<span class="sub">From task outcomes</span>'}`));
+    const grid = h('div', 'x-ledger');
+    const col = (title, items, cls = '') => {
+      if (!items.length) return;
+      grid.append(h('section', '', `<h6 class="${cls}">${title}</h6><ul>${items.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`));
+    };
+    col('Confirmed', known, 'ok');
+    col('Ruled out', ruledOut);
+    col('Still open', stillOpen, 'warn');
+    ledSec.append(grid);
+    wrap.append(ledSec);
+  }
+
+  // Latest Lead Reply / Briefing preview so you never feel cut off from Chat
+  const lastLead = [...r.chat].sort((a, b) => a.t - b.t).reverse().find((c) => c.from === 'director' && !c.note && !c.needs && (c.text || c.parts));
+  if (lastLead) {
+    const prevSec = h('section', 'p-sect');
+    const goChat = h('button', 'link', 'Open in Chat →'); goChat.type = 'button'; goChat.onclick = () => { S.view = 'chat'; S.jump = true; schedule(); };
+    const sh = h('div', 'p-sh', `<span>Latest from Lead · ${clock(lastLead.t)}</span>`); sh.append(goChat);
+    prevSec.append(sh);
+    const preview = lastLead.brief && lastLead.parts ? (lastLead.parts.where || lastLead.parts.next || '') : firstSentence(lastLead.text, 280);
+    const card = h('div', 'lead-preview', `<div class="md">${md(preview, r.tickets)}</div>`);
+    card.onclick = (e) => { if (!e.target.closest('a,button')) { S.view = 'chat'; S.jump = true; schedule(); } };
+    prevSec.append(card);
+    wrap.append(prevSec);
+  }
+}
+
+/** VIEW 2: CHAT — Pure dialogue with the Lead (zero ticket/rework event spam) + compact top status strip. */
+function renderChat(r, wrap) {
+  // Compact 1-line status strip so research progress is always visible while chatting
+  const ms = milestonesOf(r);
+  const needs = openNeeds(r);
+  const tg = r.target;
+  if (ms.length || needs.length || tg) {
+    const parts = [];
+    if (ms.length) parts.push(`${ms.filter((m) => m.state === 'done').length} of ${ms.length} milestones`);
+    if (tg && (tg.best?.value != null || tg.start != null)) parts.push(`Best ${fmtV(tg.best?.value ?? tg.start)}${tg.goal != null ? ` / ${fmtV(tg.goal)}` : ''}`);
+    const strip = h('button', 'chat-ctx', `<span class="cc-tx">${esc(parts.join(' · ') || 'Run in progress')}</span>${needs.length ? `<span class="vbadge warn">${needs.length} needs you</span>` : ''}<span class="cc-go">Overview →</span>`);
+    strip.type = 'button'; strip.onclick = () => { S.view = 'progress'; schedule(); };
+    wrap.append(strip);
+  }
+
+  let day = '';
+  const dayOf = (t) => { const d = new Date(t); const today = new Date(); const y = new Date(Date.now() - 86400000); return d.toDateString() === today.toDateString() ? 'Today' : d.toDateString() === y.toDateString() ? 'Yesterday' : d.toLocaleDateString([], { month: 'short', day: 'numeric' }); };
+  const needsOpen = new Set(needs.map((c) => c.id));
+  const chat = [...r.chat].sort((a, b) => a.t - b.t);
+  let lastUserIdx = -1;
+  chat.forEach((c, i) => { if (c.from === 'user') lastUserIdx = i; });
+  const hasPending = S.pendingMsg?.runId === r.id;
+  const answering = isLeadAnswering(r);
+  const waitingForReply = hasPending || answering || (r.status === 'running' && lastUserIdx >= 0 && !chat.slice(lastUserIdx + 1).some((x) => x.from === 'director' && !x.note && !x.checkin));
+
+  let count = 0;
+  chat.forEach((c, idx) => {
+    if (c.note && (/rejected the model/.test(c.text ?? '') || /^Picking up where we stopped/.test(c.text ?? ''))) return;
+    if (c.checkin && chat.some((x) => x.brief)) return;
+    const d = dayOf(c.t);
+    if (d !== day) { day = d; wrap.append(h('div', 'x-day', `<span>${esc(d)}</span>`)); }
+    wrap.append(chatEl(r, c, needsOpen));
+    count++;
+    if (!hasPending && idx === lastUserIdx && waitingForReply) {
+      wrap.append(h('div', 'x-msg', `<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>reading the team’s state</span></div><div class="reply-wait"><span class="spin"></span><span>Preparing reply…</span></div></div>`));
+    }
+  });
+  if (hasPending) {
+    wrap.append(h('div', 'x-user', `<div>${esc(S.pendingMsg.text)}</div>`));
+    wrap.append(h('div', 'x-msg', `<span class="x-av">L</span><div class="x-tx"><div class="x-who"><b>Lead</b><span>reading the team’s state</span></div><div class="reply-wait"><span class="spin"></span><span>Preparing reply…</span></div></div>`));
+    count++;
+  }
+  if (!count) wrap.append(h('div', 'empty', 'Ask the lead a question about progress, or steer the team below.'));
+  if (r.approval) wrap.append(approvalEl(r));
+  if (r.status !== 'running' && r.endNote && !r.chat.some((c) => c.report)) wrap.append(h('div', 'endnote', esc(r.endNote)));
+}
+
+/** Collect all task/stream activity events for the Activity view. */
+function activityItems(r) {
+  const items = [];
   const msgs = [...r.msgs].sort((a, b) => a.t - b.t);
   const lastOf = new Map(); for (const m of msgs) if (m.ticket) lastOf.set(m.ticket, m);
   for (const m of msgs) {
     if (m.kind === 'review' && m.verdict === 'revise' && m.ticket) {
       const t = r.tickets.get(m.ticket); if (!t) continue;
-      items.push({ t: m.t, el: () => evRow('back', 'mute', `<b>${esc(t.title)}</b> was sent back: ${esc(firstSentence(m.text, 160))}`, m.t, t.id) });
+      items.push({ t: m.t, cat: 'rework', stream: t.stream, el: () => evRow('back', 'warn', `<b>${esc(t.title)}</b> sent back: ${esc(firstSentence(m.text, 160))}`, m.t, t.id) });
     } else if (m.kind === 'review' && /^S\d+$/.test(m.from) && !/^Resumed:/.test(m.text ?? '')) {
       const s = r.streams.get(m.from);
-      items.push({ t: m.t, el: () => evRow('dot', 'mute', `Lead reviewed <b>${esc(s?.title ?? m.from)}</b>: ${esc(firstSentence(m.text.replace(/^(complete|needs_?more|failed):\s*/i, ''), 200))}`, m.t) });
+      items.push({ t: m.t, cat: 'review', stream: m.from, el: () => evRow('dot', 'mute', `Lead reviewed <b>${esc(s?.title ?? m.from)}</b>: ${esc(firstSentence(m.text.replace(/^(complete|needs_?more|failed):\s*/i, ''), 200))}`, m.t) });
     }
   }
   for (const t of r.tickets.values()) {
@@ -849,15 +1053,48 @@ function storyOf(r) {
     const last = t.attempts?.at(-1);
     const res = (last?.results ?? []).slice(0, 3).map((x) => `${esc(x.what || x.metric)} <span class="x-num">${x.baseline != null ? `${fmtV(x.baseline)} → ` : ''}${fmtV(x.value)}</span>`).join(' · ');
     const who = (() => { const w = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.a`)).at(-1); const rv = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.r`)).at(-1); return w ? `${ROLE_LABEL[t.role] ?? t.role} · ${HSHORT[w.harness] ?? w.harness ?? ''}${rv ? `, checked by ${HSHORT[rv.harness] ?? rv.harness}` : ''}` : ''; })();
-    if (t.status === 'accepted') items.push({ t: at, el: () => evRow('check', 'ok', `<b>${esc(t.title)}</b> — ${res || esc(firstSentence(last?.summary, 200))}`, at, t.id, who) });
-    else if (t.status === 'blocked') items.push({ t: at, el: () => evRow('alert', 'warn', `<b>${esc(t.title)}</b> is blocked: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
-    else items.push({ t: at, el: () => evRow('x', 'bad', `<b>${esc(t.title)}</b> ${t.status === 'rejected' ? 'was rejected' : 'failed'}: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
+    if (t.status === 'accepted') items.push({ t: at, cat: 'accepted', stream: t.stream, el: () => evRow('check', 'ok', `<b>${esc(t.title)}</b> — ${res || esc(firstSentence(last?.summary, 200))}`, at, t.id, who) });
+    else if (t.status === 'blocked') items.push({ t: at, cat: 'blocked', stream: t.stream, el: () => evRow('alert', 'warn', `<b>${esc(t.title)}</b> blocked: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
+    else items.push({ t: at, cat: 'blocked', stream: t.stream, el: () => evRow('x', 'bad', `<b>${esc(t.title)}</b> ${t.status === 'rejected' ? 'rejected' : 'failed'}: ${esc(firstSentence(t.note || last?.summary, 200))}`, at, t.id) });
   }
-  return items.sort((a, b) => a.t - b.t);
+  return items.sort((a, b) => b.t - a.t);
 }
+
+/** VIEW 3: ACTIVITY — Filterable chronological log of task verdicts, rework, and reviews. */
+function renderActivity(r, wrap) {
+  const all = activityItems(r);
+  const bar = h('div', 'act-bar');
+  const FILTERS = [['all', 'All'], ['accepted', 'Accepted'], ['rework', 'Sent back'], ['blocked', 'Blocked / Rejected']];
+  for (const [k, label] of FILTERS) {
+    const n = k === 'all' ? all.length : all.filter((x) => x.cat === k).length;
+    const b = h('button', 'fchip', `${label}${n ? ` · ${n}` : ''}`);
+    b.type = 'button'; b.setAttribute('aria-pressed', String(S.actFilter === k));
+    b.onclick = () => { S.actFilter = k; schedule(); };
+    bar.append(b);
+  }
+  if (r.streams.size > 1) {
+    const sel = h('select'); sel.setAttribute('aria-label', 'Filter by workstream');
+    sel.append(h('option', '', 'All workstreams')); sel.firstChild.value = '';
+    for (const s of r.streams.values()) { const o = h('option', '', esc(s.title)); o.value = s.id; if (S.actStream === s.id) o.selected = true; sel.append(o); }
+    sel.onchange = () => { S.actStream = sel.value; schedule(); };
+    bar.append(sel);
+  }
+  wrap.append(bar);
+
+  const filtered = all.filter((x) => (S.actFilter === 'all' || x.cat === S.actFilter) && (!S.actStream || x.stream === S.actStream));
+  if (!filtered.length) { wrap.append(h('div', 'empty', all.length ? 'No events match this filter.' : 'Task verdicts, rework feedback and lead reviews will appear here as work completes.')); return; }
+  const list = h('div', 'act-list');
+  for (const it of filtered) list.append(it.el());
+  wrap.append(list);
+}
+
+const PLAN_RE = /^\s*Plan:\s*\n(?:\s*[-*]\s*\[[ xX]\].*(?:\n|$))+/gm;
+const prose = (x) => String(x ?? '').replace(PLAN_RE, '').trim();
+const firstSentence = (x, max = 240) => { const p = prose(x).replace(/```[\s\S]*?```/g, ' ').replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim(); const m = new RegExp(`^(.{12,${max}}?[.!?])(\\s|$)`).exec(p); return m ? m[1] : p.slice(0, max); };
+const fmtV = (v) => (typeof v !== 'number' ? String(v) : Math.abs(v) >= 100 ? v.toFixed(1).replace(/\.0$/, '') : Math.abs(v) >= 1 ? String(+v.toFixed(2)) : String(+v.toPrecision(3)));
 function evRow(icon, cls, html, t, ticket, hint) {
   const d = h('div', `x-ev${ticket ? ' link' : ''}`, `<span class="x-g ${cls}">${XI[icon]}</span><div class="x-tx">${html}</div><time>${clock(t)}</time>`);
-  if (ticket) { d.title = `${hint ? `${hint}. ` : ''}Open this task`; d.onclick = (e) => { if (!e.target.closest('a,button')) openTicket(ticket); }; }
+  if (ticket) { d.title = `${hint ? `${hint}. ` : ''}Open in inspector`; d.onclick = (e) => { if (!e.target.closest('a,button')) openTicket(ticket); }; }
   return d;
 }
 function chatEl(r, c, open) {
@@ -910,23 +1147,24 @@ function renderNow(r) {
     const parts = live.slice(0, 3).map((a) => { const n = named(a); const w = nowOf(a); return `${esc(shortTitle(n.what))} <em class="${w.waiting ? 'warn' : ''}">${esc(n.model)} · ${w.waiting ? `waiting ${dur(w.waiting)}` : dur(Date.now() - a.t)}</em>`; });
     const cyc = Math.max(0, ...[...r.streams.values()].map((s) => s.cycle ?? 0));
     const queued = [...r.tickets.values()].filter((t) => ['queued', 'waiting'].includes(t.status) && (t.cycle ?? cyc) === cyc);
-    const line = h('button', 'x-nowline', `<span class="x-pulse${live.some((a) => nowOf(a).waiting) ? ' warn' : ''}"></span><span class="x-nowtx"><b>${live.length} working</b> · ${parts.join(' · ')}${live.length > 3 ? ` · and ${live.length - 3} more` : ''}</span><span class="x-nowmore">${queued.length ? `${queued.length} queued ` : ''}${XI.chev}</span>`);
+    const hasWarn = live.some((a) => nowOf(a).waiting);
+    const line = h('button', 'x-nowline', `${hasWarn ? `<span class="gl warn">${XI.alert}</span>` : '<span class="spin"></span>'}<span class="x-nowtx"><b>${live.length} working</b> · ${parts.join(' · ')}${live.length > 3 ? ` · +${live.length - 3} more` : ''}</span><span class="x-nowmore">${queued.length ? `${queued.length} queued ` : ''}${XI.chev}</span>`);
     line.type = 'button'; line.onclick = () => { S.nowOpen = !S.nowOpen; schedule(); };
     box.append(line);
     if (S.nowOpen) {
       const body = h('div', 'x-nowbody');
       for (const a of live) {
         const n = named(a); const w = nowOf(a); const where = placeOf(a);
-        const row = h('button', 'x-ag', `<span class="x-pulse${w.waiting ? ' warn' : ''}"></span><span class="x-agr">${esc(n.who)} <em>${esc(n.model)}</em></span><span class="x-aga">${w.waiting ? `<span class="warn">Waiting ${dur(w.waiting)}</span> — ` : ''}${esc(w.text)}</span><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><time data-since="${a.t}">${dur(Date.now() - a.t)}</time>`);
+        const row = h('button', 'x-ag', `${w.waiting ? `<span class="gl warn">${XI.alert}</span>` : '<span class="spin"></span>'}<span class="x-agr">${esc(n.who)} <em>${esc(n.model)}</em></span><span class="x-aga">${w.waiting ? `<span class="warn">Waiting ${dur(w.waiting)}</span> — ` : ''}${esc(w.text)}</span><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><time data-since="${a.t}">${dur(Date.now() - a.t)}</time>`);
         row.type = 'button'; row.title = `${n.who}: ${n.what}`; row.onclick = () => openAgent(a.id);
         body.append(row);
       }
-      if (queued.length) body.append(h('div', 'x-next', `Next: ${queued.slice(0, 3).map((t) => `${esc(t.title)}${t.deps?.length ? ` <span class="x-mute">after ${esc(t.deps.map((d) => r.tickets.get(d)?.title ?? d).map(shortTitle).join(', '))}</span>` : ''}`).join(' · ')}${queued.length > 3 ? ` · and ${queued.length - 3} more` : ''}`));
+      if (queued.length) body.append(h('div', 'x-next', `Next: ${queued.slice(0, 3).map((t) => `${esc(t.title)}${t.deps?.length ? ` <span class="x-mute">after ${esc(t.deps.map((d) => r.tickets.get(d)?.title ?? d).map(shortTitle).join(', '))}</span>` : ''}`).join(' · ')}${queued.length > 3 ? ` · +${queued.length - 3} more` : ''}`));
       box.append(body);
     }
   }
   const sg = h('div', 'x-sugg');
-  for (const q of sugg) { const b = h('button', '', esc(q)); b.type = 'button'; b.onclick = () => send(q); sg.append(b); }
+  for (const q of sugg) { const b = h('button', '', esc(q)); b.type = 'button'; b.onclick = () => { S.view = 'chat'; send(q); }; sg.append(b); }
   box.append(sg);
 }
 const shortTitle = (s) => { const w = String(s ?? '').split(/\s+/); return w.length > 7 ? `${w.slice(0, 7).join(' ')}…` : String(s ?? ''); };
@@ -1012,20 +1250,80 @@ function planOf(a) {
   }
   return null;
 }
+function configSummary() {
+  const mode = $('#mode').selectedOptions[0]?.textContent || 'Research';
+  const size = $('#size').selectedOptions[0]?.textContent || 'Standard';
+  const indep = $('#indep').value === 'plan' ? 'Approve plans' : 'Full auto';
+  const bud = Number($('#budget').value);
+  return `${mode} · ${size} · ${indep}${bud ? ` · $${bud}` : ''}`;
+}
 function renderComposer() {
   const r = cur();
   const fresh = !r;
-  $('#mode').closest('.sel').hidden = !fresh;
-  $('#indep').closest('.sel').hidden = !fresh;
-  $('#size').closest('.sel').hidden = !fresh;
-  $('#budget').closest('.sel').hidden = !fresh;
-  $('#estimate').hidden = !fresh;
-  if (fresh) loadEstimate();
+  $('#configBtn').hidden = !fresh;
+  if (fresh) {
+    loadEstimate();
+    $('#configBtn').innerHTML = `${IC.sliders}<span>${esc(configSummary())}</span>${IC.down}`;
+  }
   $('#teamBtn').innerHTML = `${IC.team}<span>${esc(teamSummary())}</span>`;
   const canResume = !fresh && r.status !== 'running' && [...r.tickets.values()].some((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status));
-  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Ask the lead anything, or tell the team what to change…' : canResume ? 'Ask about it, or say continue to pick the work up again…' : 'Ask about the results, or ask for more work…';
-  $('#composerHint').textContent = fresh || r.status === 'running' ? '' : canResume ? 'Say “continue” to resume the unfinished tickets; questions are just answered' : 'Questions are answered; ask for more work to start another cycle';
+  $('#input').placeholder = fresh ? 'Describe the goal, @ a file or folder, / for commands…' : r.approval?.kind === 'plan' ? 'Tell the director what to change in the plan…' : r.status === 'running' ? 'Ask the lead a question, or steer the team…' : canResume ? 'Ask about it, or say continue to pick the work up again…' : 'Ask about the results, or ask for more work…';
+  $('#composerHint').textContent = fresh ? ($('#estimate').textContent || '') : r.status === 'running' ? 'Questions are answered in Chat without interrupting workers' : canResume ? 'Say “continue” to resume unfinished tasks' : 'Questions are answered; ask for work to start another cycle';
   sendMode();
+}
+
+function openConfigPop(anchor) {
+  if (S.pop) { S.pop.el.remove(); const same = S.pop.anchor === anchor; S.pop = null; if (same) return; }
+  const el = h('div', 'pop cfgpop');
+  const row = (label, selId) => {
+    const src = $(selId);
+    const r = h('label', 'cfr', `<span>${label}</span>`);
+    const sel = h('select');
+    for (const o of src.options) { const co = h('option', '', esc(o.textContent)); co.value = o.value; if (o.selected) co.selected = true; sel.append(co); }
+    sel.onchange = () => { src.value = sel.value; src.dispatchEvent(new Event('change')); schedule(); };
+    r.append(sel);
+    return r;
+  };
+  el.append(row('Mode', '#mode'), row('Independence', '#indep'), row('Size', '#size'), row('Budget cap', '#budget'));
+  if ($('#estimate').textContent) el.append(h('div', 'cfest', esc($('#estimate').textContent)));
+  const st = { el, anchor };
+  S.pop = st; document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  el.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 320))}px`;
+  el.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
+}
+
+function openOrgStatus(anchor) {
+  if (S.pop) { S.pop.el.remove(); const same = S.pop.anchor === anchor; S.pop = null; if (same) return; }
+  const r = cur();
+  const el = h('div', 'pop orgpop');
+  if (r) {
+    const live = [...r.agents.values()].filter((a) => a.status === 'running').length;
+    const toks = (r.usage.tokens ?? 0) + [...r.agents.values()].reduce((n, a) => n + (a.status === 'running' ? a.live ?? 0 : 0), 0);
+    el.append(h('dl', 'op-stats', `<div><dt>Agents</dt><dd>${live} / ${r.agents.size}</dd></div><div><dt>Tokens</dt><dd>${fmtTok(toks)}</dd></div><div><dt>Cost</dt><dd>$${(r.usage.cost ?? 0).toFixed(2)}</dd></div>`));
+  }
+  const add = (ic, label, sub, fn) => {
+    const b = h('button', 'mi', `<span class="ic">${ic}</span><span class="nm">${esc(label)}</span><span class="pth">${esc(sub)}</span>`);
+    b.type = 'button'; b.onclick = () => { el.remove(); S.pop = null; fn(); };
+    el.append(b);
+  };
+  add(IC.gauge, 'Usage & quotas', `${S.accounts.size} accounts`, () => openUsagePanel());
+  add(IC.team, 'Team & models', teamSummary(), () => openPanel('team'));
+  add(IC.plug, 'Harnesses', 'Connect logins', () => openHarnesses());
+  el.append(h('div', 'msep'));
+  if (r) {
+    add(IC.board, 'Tickets board', `${r.tickets.size} tasks`, () => openPanel('board'));
+    add(IC.report, "Director's report", r.report ? 'Ready' : 'At cycle end', () => openPanel('report'));
+  }
+  add(IC.folder, 'Workspace files', base(S.settings.dir) ?? '', () => openPanel('files'));
+  add(IC.classic, 'Classic swarm view', 'Legacy UI', () => { location.href = `/classic?t=${encodeURIComponent(token)}`; });
+  const st = { el, anchor };
+  S.pop = st; document.body.append(el);
+  const rc = anchor.getBoundingClientRect();
+  el.style.right = `${Math.max(8, window.innerWidth - rc.right)}px`;
+  el.style.top = `${rc.bottom + 8}px`;
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
 }
 
 function fillModes() {
@@ -1035,7 +1333,7 @@ function fillModes() {
 
 // ---------- team: which harness plays each role, and on which model ----------
 const TEAM_PRESETS = [
-  ['agy leads, Claude and Codex work', { director: ['antigravity'], lead: ['antigravity'], researcher: ['claude', 'codex'], engineer: ['claude', 'codex'], reviewer: ['claude', 'codex'] }],
+  ['Antigravity leads, Claude and Codex work', { director: ['antigravity'], lead: ['antigravity'], researcher: ['claude', 'codex'], engineer: ['claude', 'codex'], reviewer: ['claude', 'codex'] }],
   ['Claude leads, Codex builds', { director: ['claude'], lead: ['claude'], researcher: ['claude', 'antigravity'], engineer: ['codex'], reviewer: ['claude', 'antigravity'] }],
   ['Everyone does everything', { director: [], lead: [], researcher: [], engineer: [], reviewer: [] }],
 ];
@@ -1064,7 +1362,7 @@ async function loadModels(hn) {
   if (document.activeElement === $('#input') && caretToken()?.kind === '/') openSuggest(); // a /model list waiting on this harness
 }
 const families = () => [...new Set([...S.accounts.values()].filter((a) => a.enabled !== false).map((a) => a.harness))].sort((a, b) => ['antigravity', 'claude', 'codex', 'opencode'].indexOf(a) - ['antigravity', 'claude', 'codex', 'opencode'].indexOf(b));
-const short = (hn) => ({ antigravity: 'agy', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', gemini: 'Gemini' }[hn] ?? hn);
+const short = (hn) => ({ antigravity: 'Antigravity', claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', gemini: 'Gemini' }[hn] ?? hn);
 let saveT = null;
 function saveTeam() {
   S.rosterDirty = true;
@@ -1079,7 +1377,7 @@ function teamSummary() {
   const fam = (role) => (R.roles[role].harnesses?.length ? R.roles[role].harnesses : ['any']).map(short);
   const lead = [...new Set([...fam('director'), ...fam('lead')])].join(', ');
   const work = [...new Set([...fam('researcher'), ...fam('engineer')])].join(', ');
-  return `${lead} leads · ${work} work`;
+  return `${lead} ${lead.includes(',') ? 'lead' : 'leads'} · ${work} ${work.includes(',') ? 'work' : 'works'}`;
 }
 /** Role rows: harness chips (who may play it) and, per chosen harness, the model it runs. */
 function roleEditor(box) {
@@ -1156,117 +1454,302 @@ function openTeamPop(anchor) {
   S.pop = st; st.render(); document.body.append(el);
   const r = anchor.getBoundingClientRect();
   el.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 528))}px`;
-  el.style.maxHeight = `${Math.max(240, r.top - 24)}px`;
-  el.style.bottom = `${window.innerHeight - r.top + 8}px`;
+  const above = r.top - 16; const under = window.innerHeight - r.bottom - 16;
+  el.style.maxHeight = `${Math.max(240, above, under)}px`;
+  if (above >= under) el.style.bottom = `${window.innerHeight - r.top + 8}px`; else el.style.top = `${r.bottom + 8}px`;
   setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!el.contains(e.target) && !anchor.contains(e.target)) { el.remove(); if (S.pop === st) S.pop = null; document.removeEventListener('pointerdown', off); } }), 0);
 }
 
-// ---------- right panel ----------
-function renderTabs() {
+// ---------- contextual right inspector ----------
+function renderPanelHeader() {
   const r = cur();
-  for (const b of document.querySelectorAll('#tabs button')) {
-    b.setAttribute('aria-selected', String(b.dataset.tab === S.tab));
-    if (b.dataset.tab === 'board' && r) { const n = r.status !== 'running' ? 0 : [...r.tickets.values()].filter((t) => ['working', 'rework', 'review'].includes(t.status)).length; b.innerHTML = `Board${n ? `<span class="badge">${n}</span>` : ''}`; }
-    if (b.dataset.tab === 'agent') b.hidden = !S.agent && S.tab !== 'agent';
-    if (b.dataset.tab === 'files') b.innerHTML = `Files${S.ftabs.length ? `<span class="badge">${S.ftabs.length}</span>` : ''}`;
+  $('#panelBack').hidden = S.panelHistory.length === 0;
+  const acts = $('#panelActs'); acts.innerHTML = '';
+  const tab = S.tab === 'ticket' || S.tab === 'agent' ? 'inspect' : S.tab;
+  if (tab === 'inspect') {
+    const t = S.ticket ? r?.tickets.get(S.ticket) : null;
+    const a = S.agent ? (r?.agents.get(S.agent) ?? r?.agents.get(`${S.agent}~`)) : null;
+    $('#panelTitle').textContent = t ? `Task ${t.id}` : a ? (ROLE_LABEL[a.role] ?? 'Agent') : 'Inspector';
+    $('#panelSub').textContent = t ? (r?.streams.get(t.stream)?.title ?? ROLE_LABEL[t.role] ?? '') : a ? a.id.replace(/~$/, '') : '';
+  } else if (tab === 'board') {
+    const s = S.streamFocus ? r?.streams.get(S.streamFocus) : null;
+    $('#panelTitle').textContent = s ? s.title : 'Tickets board';
+    $('#panelSub').textContent = r ? `${r.tickets.size} tasks` : '';
+  } else if (tab === 'team') {
+    $('#panelTitle').textContent = 'Team & models';
+    $('#panelSub').textContent = teamSummary();
+  } else if (tab === 'files') {
+    $('#panelTitle').textContent = S.factive ? S.factive.split('/').pop() : 'Workspace files';
+    $('#panelSub').textContent = S.factive ?? (base(S.settings.dir) || '');
+    const ref = h('button', 'icon', IC.refresh); ref.type = 'button'; ref.title = 'Refresh files';
+    ref.onclick = () => { pathIdx = null; S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); $('#panel').dataset.file = '__stale'; schedule(); };
+    acts.append(ref);
+  } else if (tab === 'usage') {
+    $('#panelTitle').textContent = 'Harness usage & quotas';
+    $('#panelSub').textContent = `${S.accounts.size} accounts across ${harnessSummary().length} harnesses`;
+    const ref = h('button', 'ghost', 'Refresh'); ref.type = 'button';
+    ref.onclick = async () => { ref.textContent = 'Refreshing…'; ref.disabled = true; try { await call('POST', '/api/usage'); } catch (e) { toast(e.message); } ref.textContent = 'Refresh'; ref.disabled = false; schedule(); };
+    const probe = h('button', 'ghost', 'Check Claude'); probe.type = 'button'; probe.title = 'Runs one tiny Haiku call per Claude account to read its quota';
+    probe.onclick = async () => { probe.textContent = 'Checking…'; probe.disabled = true; try { await call('POST', '/api/usage?probe=1'); } catch (e) { toast(e.message); } probe.textContent = 'Check Claude'; probe.disabled = false; schedule(); };
+    acts.append(ref, probe);
+  } else if (tab === 'report') {
+    $('#panelTitle').textContent = "Director's report";
+    $('#panelSub').textContent = r?.report ? 'Latest cycle' : 'Pending';
+  }
+}
+
+function openUsagePanel() {
+  openPanel('usage');
+  // Auto-refresh free-to-read harness quotas if any enabled non-Claude account has no reading yet
+  const needsRead = [...S.accounts.values()].some((a) => a.enabled !== false && a.harness !== 'claude' && !a.quota);
+  if (needsRead && !S.usageAutoProbed) {
+    S.usageAutoProbed = true;
+    call('POST', '/api/usage').catch(() => {});
   }
 }
 
 function renderPanel() {
   const p = $('#panel');
-  if (S.tab === 'files' && p.dataset.tab === 'files' && p.dataset.file === (S.factive ?? '')) return; // keep scroll in the viewer
-  const keep = p.dataset.tab === S.tab ? p.scrollTop : 0;
-  if (S.tab === 'team' && p.dataset.tab === 'team' && p.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return; // do not steal focus mid-edit
-  p.innerHTML = ''; p.dataset.tab = S.tab; delete p.dataset.file;
-  ({ ticket: panelTicket, agent: panelAgent, board: panelBoard, team: panelTeam, files: panelFiles, report: panelReport })[S.tab](p);
+  const tab = S.tab === 'ticket' || S.tab === 'agent' ? 'inspect' : S.tab;
+  if (tab === 'files' && p.dataset.tab === 'files' && p.dataset.file === (S.factive ?? '__tree')) return;
+  const keep = p.dataset.tab === tab ? p.scrollTop : 0;
+  if (tab === 'team' && p.dataset.tab === 'team' && p.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+  p.innerHTML = ''; p.dataset.tab = tab; delete p.dataset.file;
+  ({ inspect: panelInspect, usage: panelUsage, board: panelBoard, team: panelTeam, files: panelFiles, report: panelReport })[tab](p);
   p.scrollTop = keep;
+}
+
+/** Toggle one or many accounts with instant optimistic UI feedback. */
+async function toggleAccounts(accts, enable) {
+  const prev = accts.map((a) => [a, a.enabled]);
+  for (const a of accts) a.enabled = enable;
+  schedule();
+  try {
+    await Promise.all(accts.map((a) => cmd(`account ${enable ? 'enable' : 'disable'} ${a.id}`)));
+  } catch (e) {
+    for (const [a, old] of prev) a.enabled = old;
+    schedule();
+    toast(e.message);
+  }
+}
+
+/** First-class Harness Usage & Quotas view: every harness, every account, live quota bars, reset countdowns, load & session spend. */
+function panelUsage(p) {
+  const groups = harnessSummary();
+  if (!groups.length) {
+    p.append(h('div', 'empty', 'No accounts connected yet.'));
+    const b = h('button', 'primary', 'Connect harnesses…'); b.type = 'button'; b.style.marginTop = '8px'; b.onclick = openHarnesses;
+    p.append(b); return;
+  }
+  const all = [...S.accounts.values()];
+  const totalReady = all.filter((a) => a.enabled !== false && a.authed !== false && !(a.status === 'limited' && a.limitedUntil > Date.now())).length;
+  const totalRun = all.reduce((n, a) => n + (a.load || 0), 0);
+  const totalLim = all.filter((a) => a.enabled !== false && a.status === 'limited' && a.limitedUntil > Date.now()).length;
+  const totalTok = all.reduce((n, a) => n + (a.usage?.tokens || 0), 0);
+  const totalCost = all.reduce((n, a) => n + (a.usage?.cost || 0), 0);
+
+  p.append(h('dl', 'u-kpis', `
+    <div><dt>Ready</dt><dd>${totalReady} / ${all.length}</dd></div>
+    <div><dt>Running</dt><dd>${totalRun}</dd></div>
+    <div><dt>Limited</dt><dd class="${totalLim ? 'warn' : ''}">${totalLim}</dd></div>
+    <div><dt>Session</dt><dd>${fmtTok(totalTok)}${totalCost > 0 ? ` · $${totalCost.toFixed(2)}` : ''}</dd></div>
+  `));
+
+  for (const g of groups) {
+    const anyOn = g.enabled.length > 0;
+    const sec = h('section', `u-harness${anyOn ? '' : ' off'}`);
+    sec.dataset.harness = g.hn;
+    const sub = [
+      `${g.ready.length}/${g.accts.length} ready`,
+      g.load ? `${g.load} running` : '',
+      g.limited.length ? `${g.limited.length} limited` : '',
+      g.tokens ? `${fmtTok(g.tokens)} tok` : '',
+      g.cost > 0 ? `$${g.cost.toFixed(2)}` : '',
+    ].filter(Boolean).join(' · ');
+    const head = h('div', 'uh-head', `<i class="hm-dot" style="background:${HCOLOR(g.hn)}"></i><b>${esc(HLABEL[g.hn] ?? g.hn)}</b><span>${esc(sub)}</span>`);
+    const hsw = h('button', 'sw'); hsw.type = 'button'; hsw.setAttribute('role', 'switch'); hsw.setAttribute('aria-checked', String(anyOn));
+    hsw.title = anyOn ? `Turn off all ${HLABEL[g.hn] ?? g.hn} accounts` : `Turn on all ${HLABEL[g.hn] ?? g.hn} accounts`;
+    hsw.onclick = () => toggleAccounts(g.accts, !anyOn);
+    head.prepend(hsw);
+    sec.append(head);
+
+    const sorted = [...g.accts].sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+    for (const a of sorted) {
+      const lim = a.status === 'limited' && a.limitedUntil > Date.now();
+      const row = h('div', `ua-row${a.enabled === false ? ' off' : ''}`);
+      const top = h('div', 'ua-top');
+      const sw = h('button', 'sw'); sw.type = 'button'; sw.setAttribute('role', 'switch'); sw.setAttribute('aria-checked', String(a.enabled !== false));
+      sw.title = a.enabled !== false ? 'In use — click to turn off' : 'Off — click to turn on';
+      sw.onclick = () => toggleAccounts([a], a.enabled === false);
+      const stateTag = lim
+        ? `<span class="x-tag warn">Limited · resets ${inTime(a.limitedUntil)}</span>`
+        : a.authed === false
+          ? '<span class="x-tag bad">Signed out</span>'
+          : a.enabled === false
+            ? '<span class="x-tag">Off</span>'
+            : a.load
+              ? `<span class="x-tag acc">${a.load} running</span>`
+              : '<span class="x-tag ok">Ready</span>';
+      top.append(sw, h('div', 'ua-id', `<b>${esc(a.id)}</b>${a.email || (a.label && a.label !== a.harness) ? `<small>${esc(a.email || a.label)}</small>` : ''}`), h('div', 'ua-st', stateTag));
+      row.append(top);
+
+      const q = a.quota;
+      const body = h('div', 'ua-bars');
+      if (q?.windows?.length) {
+        for (const x of q.windows) {
+          const pct = Math.max(0, Math.min(100, Math.round(x.used * 100)));
+          const cls = x.blocked || pct >= 90 ? 'hot' : pct >= 70 ? 'warm' : 'ok';
+          body.append(h('div', `ubar ${cls}`, `<span class="nm">${esc(x.name.replace(/_/g, ' '))}</span><span class="utr"><i style="width:${pct}%"></i></span><span class="pc">${pct}%</span><span class="rs">${x.resetsAt ? inTime(x.resetsAt) : ''}</span>`));
+        }
+      } else if (q?.free) {
+        body.append(h('div', 'unote', `Free models · ${fmtTok(q.tokens)} tokens across ${q.sessions} sessions`));
+      } else {
+        body.append(h('div', 'unote', a.harness === 'claude' ? 'No quota reading yet — click “Check Claude” above or wait for its next call.' : 'No quota reading yet — click “Refresh” above.'));
+      }
+      const meta = [
+        a.usage?.tokens ? `This session: ${fmtTok(a.usage.tokens)} tok${a.usage.cost ? ` · $${a.usage.cost.toFixed(2)}` : ''}` : '',
+        a.slotCap ? `Max ${a.slotCap} concurrent` : '',
+        a.badModels?.length ? `Rejected models: ${a.badModels.map((m) => m || 'default').join(', ')}` : '',
+      ].filter(Boolean);
+      if (meta.length) body.append(h('div', 'unote', esc(meta.join(' · '))));
+      row.append(body);
+      sec.append(row);
+    }
+    p.append(sec);
+  }
+
+  const foot = h('div', 'u-foot');
+  const mg = h('button', 'btn', 'Manage harnesses & logins…'); mg.type = 'button'; mg.onclick = openHarnesses;
+  foot.append(h('span', 'note', 'Accounts ≥90% are used last; limited accounts rejoin automatically when their window resets.'), mg);
+  p.append(foot);
 }
 
 function acctChip(id, harness) { return id ? `<span class="acct" style="--c:${HCOLOR(harness ?? S.accounts.get(id)?.harness)}">${esc(id)}</span>` : '<span class="acct">unassigned</span>'; }
 
-// ---------- one agent: who it is, what it is doing, everything it did ----------
-const LOG_FILTERS = [['all', 'All'], ['tool', 'Commands'], ['text', 'Messages'], ['err', 'Problems']];
-function panelAgent(p) {
-  const r = cur(); const a = r?.agents.get(S.agent) ?? r?.agents.get(`${S.agent}~`);
-  if (!a) { p.append(h('div', 'empty', 'Click a working agent in the Now line or the sidebar to follow it here.')); return; }
-  const live = a.status === 'running' && r.status === 'running';
-  const t = /^T\d+/.test(a.id) ? r.tickets.get(a.id.split('.')[0]) : null;
-  const s = t ? r.streams.get(t.stream) : null;
-  const d = doing(r, a); const w = nowOf(a); const where = placeOf(a);
-  const said = a.logs.filter((l) => l.k === 'text').map((l) => ({ t: l.t, x: prose(l.x) })).filter((l) => l.x && !/^\s*[{[]/.test(l.x)).at(-1);
+/** Unified Attempt-Centric Inspector: merges Task brief, Attempt switcher, Reviewer feedback, Agent plan, and plain-English steps. */
+function panelInspect(p) {
+  const r = cur();
+  const t = S.ticket ? r?.tickets.get(S.ticket) : null;
+  if (!t) return panelStandaloneAgent(p);
+
+  const s = r.streams.get(t.stream);
+  const attempts = t.attempts ?? [];
+  const allAgents = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`));
+  const liveAgent = allAgents.filter((a) => a.status === 'running').at(-1);
+  const maxTry = Math.max(attempts.length, ...allAgents.map((a) => Number(/\.(?:a|r)(\d+)/.exec(a.id)?.[1] ?? 0)), 1);
+  const selN = S.attemptIdx && S.attemptIdx <= maxTry ? S.attemptIdx : maxTry;
+  const att = attempts.find((x) => x.n === selN) ?? null;
+  const prevAtt = selN > 1 ? attempts.find((x) => x.n === selN - 1) : null;
+  const workerAg = allAgents.filter((a) => a.id === `${t.id}.a${selN}` || a.id === `${t.id}.a${selN}~`).at(-1)
+    ?? allAgents.filter((a) => /\.a\d+/.test(a.id)).at(-1);
+  const revAg = allAgents.filter((a) => a.id === `${t.id}.r${selN}` || a.id === `${t.id}.r${selN}~`).at(-1);
+  const activeAg = (liveAgent && Number(/\.(?:a|r)(\d+)/.exec(liveAgent.id)?.[1] ?? 0) === selN) ? liveAgent : (workerAg ?? revAg);
+  const live = !!(activeAg && activeAg.status === 'running' && r.status === 'running');
+  const where = placeOf(activeAg);
+  const w = activeAg ? nowOf(activeAg) : { waiting: 0, text: '' };
+
+  // Header
   const head = h('div', 'x-ph');
-  const tries = t?.attempts?.length ?? 0;
-  head.innerHTML = `<div class="x-role">${esc([d.who, a.model ?? HSHORT[a.harness] ?? a.harness, s?.title].filter(Boolean).join(' · '))}</div><h3>${esc(t?.title ?? d.what ?? a.title ?? a.id)}</h3>
-    <div class="x-facts"><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><span class="x-tag" ${live ? `data-since="${a.t}"` : ''}>${dur((a.t1 ?? Date.now()) - a.t)}</span>${tries > 1 ? `<span class="x-tag">try ${tries}</span>` : ''}${a.account ? `<span class="x-tag">${esc(a.account.replace(/~$/, ''))}</span>` : ''}${a.tokens || a.live ? `<span class="x-tag">${fmtTok((a.tokens ?? 0) + (live ? a.live ?? 0 : 0))} tokens</span>` : ''}${live ? (w.waiting ? `<span class="x-tag warn">Waiting ${dur(w.waiting)}</span>` : '<span class="x-tag ok">Working</span>') : `<span class="x-tag${a.status === 'done' ? ' ok' : ''}">${a.status === 'done' ? 'Finished' : r.status !== 'running' && a.status === 'running' ? 'Paused' : 'Stopped'}</span>`}</div>
-    ${said ? `<div class="x-said"><div class="x-lbl">In its own words · ${clock(said.t)}</div><div class="md">${md(said.x.length > 600 ? `${said.x.slice(0, 600)}…` : said.x, r.tickets)}</div></div>` : ''}`;
+  const statusCls = t.status === 'accepted' ? ' ok' : ['blocked', 'rework'].includes(t.status) ? ' warn' : ['rejected', 'failed'].includes(t.status) ? ' bad' : live ? ' acc' : '';
+  head.innerHTML = `<div class="x-role">${esc([ROLE_LABEL[t.role] ?? t.role, activeAg?.model ?? HSHORT[activeAg?.harness] ?? activeAg?.harness, s?.title].filter(Boolean).join(' · '))}</div>
+    <h3>${esc(t.title)}</h3>
+    <div class="x-facts">
+      <span class="x-tag${statusCls}">${esc(t.status)}</span>
+      <span class="x-tag">${esc(t.id)}</span>
+      ${where ? `<span class="x-tag acc">${esc(where)}</span>` : ''}
+      ${activeAg ? `<span class="x-tag" ${live ? `data-since="${activeAg.t}"` : ''}>${dur((activeAg.t1 ?? Date.now()) - activeAg.t)}</span>` : ''}
+      ${activeAg?.account ? `<span class="x-tag">${esc(activeAg.account.replace(/~$/, ''))}</span>` : ''}
+      ${live && w.waiting ? `<span class="x-tag warn">Waiting ${dur(w.waiting)}</span>` : ''}
+    </div>`;
+
   const acts = h('div', 'x-pacts');
-  if (t) { const b = h('button', 'ghost', 'Task details'); b.type = 'button'; b.onclick = () => openTicket(t.id); acts.append(b); }
-  if (live) {
-    const b = h('button', 'ghost', 'Hand over'); b.type = 'button';
-    b.title = 'Stop this attempt and give the work, with what it has done so far, to another account. Use it when an agent looks stuck.';
-    b.onclick = () => call('POST', '/api/org/agent/handover', { runId: r.id, agentId: a.id }).then(() => toast('Handing over to another account…', false)).catch((e) => toast(e.message));
-    acts.append(b);
+  if (live && activeAg) {
+    const hb = h('button', 'ghost', 'Hand over'); hb.type = 'button';
+    hb.title = 'Stop this attempt and hand the work to another account';
+    hb.onclick = () => call('POST', '/api/org/agent/handover', { runId: r.id, agentId: activeAg.id }).then(() => toast('Handing over to another account…', false)).catch((e) => toast(e.message));
+    acts.append(hb);
   }
-  const cp = h('button', 'ghost', 'Copy log'); cp.type = 'button';
-  cp.onclick = () => navigator.clipboard.writeText(a.logs.map((l) => `${l.k === 'tool' ? '$ ' : l.k === 'err' ? '! ' : ''}${l.x}`).join('\n')).then(() => toast('Copied', false));
-  acts.append(cp);
-  head.append(acts);
-  if (a.error && !live) head.append(h('div', 'agerr', esc(a.error)));
+  if (activeAg?.logs?.length) {
+    const cp = h('button', 'ghost', 'Copy log'); cp.type = 'button';
+    cp.onclick = () => navigator.clipboard.writeText(activeAg.logs.map((l) => `${l.k === 'tool' ? '$ ' : l.k === 'err' ? '! ' : ''}${l.x}`).join('\n')).then(() => toast('Copied', false));
+    acts.append(cp);
+  }
+  if (acts.children.length) head.append(acts);
+  if (t.note) head.append(h('p', 'note', esc(t.note)));
+  if (activeAg?.error && !live) head.append(h('div', 'agerr', esc(activeAg.error)));
   p.append(head);
-  const plan = planOf(a);
+
+  // Attempt switcher (shows immediately when >1 attempt exists)
+  if (maxTry > 1) {
+    const tabs = h('div', 'att-tabs'); tabs.setAttribute('role', 'tablist');
+    for (let n = maxTry; n >= 1; n--) {
+      const a = attempts.find((x) => x.n === n);
+      const isLiveTry = liveAgent && Number(/\.(?:a|r)(\d+)/.exec(liveAgent.id)?.[1] ?? 0) === n;
+      const stLabel = isLiveTry ? 'active' : a?.review?.verdict === 'accept' ? 'accepted' : a?.review?.verdict === 'revise' ? 'sent back' : a?.review?.verdict === 'reject' ? 'rejected' : '';
+      const b = h('button', 'att-tab', `Attempt ${n}${stLabel ? ` <span class="x-mute">· ${esc(stLabel)}</span>` : ''}`);
+      b.type = 'button'; b.setAttribute('aria-selected', String(n === selN));
+      b.onclick = () => { S.attemptIdx = n; schedule(); };
+      tabs.append(b);
+    }
+    p.append(tabs);
+  }
+
+  // Previous reviewer feedback right at the top when inspecting a rework attempt
+  if (prevAtt?.review?.feedback) {
+    p.append(h('div', 'fb-callout', `<div class="fb-h">Why attempt ${prevAtt.n} was sent back (${prevAtt.review.score}/10)</div><div class="md">${md(prevAtt.review.feedback, r.tickets)}</div>`));
+  }
+
+  // Current attempt summary & review (if finished)
+  if (att) {
+    if (att.summary) {
+      p.append(h('div', 'x-said', `<div class="x-lbl">Attempt ${att.n} summary · ${esc(att.account ?? '')}</div><div class="md">${md(att.summary, r.tickets)}</div>`));
+    }
+    if (att.review) {
+      p.append(h('div', 'x-said', `<div class="x-lbl">Review · <span class="kind ${att.review.verdict}">${esc(att.review.verdict)}</span> ${att.review.score}/10 · ${esc(att.review.account ?? '')}</div><div class="md">${md(att.review.feedback, r.tickets)}</div>`));
+    }
+  } else if (activeAg) {
+    const said = activeAg.logs.filter((l) => l.k === 'text').map((l) => ({ t: l.t, x: prose(l.x) })).filter((l) => l.x && !/^\s*[{[]/.test(l.x)).at(-1);
+    if (said) p.append(h('div', 'x-said', `<div class="x-lbl">In its own words · ${clock(said.t)}</div><div class="md">${md(said.x.length > 500 ? `${said.x.slice(0, 500)}…` : said.x, r.tickets)}</div>`));
+  }
+
+  // Agent's Plan checklist
+  const plan = activeAg ? planOf(activeAg) : null;
   if (plan?.length) {
     const done = plan.filter((x) => x.done).length; const next = plan.findIndex((x) => !x.done);
-    p.append(h('div', 'x-plan', `<div class="x-lbl">Its plan · ${done} of ${plan.length}</div>${plan.map((x, i) => `<div class="x-pi ${x.done ? 'd' : i === next ? 'n' : ''}">${x.done ? XI.check : i === next ? XI.loop : XI.dot}<span>${esc(x.text)}</span></div>`).join('')}`));
+    p.append(h('div', 'x-plan', `<div class="x-lbl">Plan · ${done} of ${plan.length}</div>${plan.map((x, i) => `<div class="x-pi ${x.done ? 'd' : i === next ? 'n' : ''}">${x.done ? XI.check : i === next ? XI.loop : XI.dot}<span>${esc(x.text)}</span></div>`).join('')}`));
   }
-  const raw = !!S.showRaw;
-  const th = h('div', 'x-tlh', `<span class="x-lbl">What it did</span><label><input type="checkbox" ${raw ? 'checked' : ''}> Show commands</label>`);
-  th.querySelector('input').onchange = (e) => { S.showRaw = e.target.checked; delete p.dataset.agent; schedule(); };
-  p.append(th);
-  const box = h('div', `x-tl${raw ? ' raw' : ''}`);
-  const steps = stepsOfAgent(a).slice(-150);
-  if (!steps.length) box.append(h('div', 'empty', live ? 'Nothing yet…' : 'Nothing logged.'));
-  for (const st of steps) {
-    const ic = st.kind === 'say' ? 'say' : st.kind === 'err' ? 'alert' : st.kind === 'start' ? 'play' : STEP_ICON[st.kind] ?? 'run';
-    const cls = st.kind === 'err' ? 'bad' : st.kind === 'wait' ? 'warn' : st.kind === 'test' ? 'ok' : 'mute';
-    const row = h('div', `x-step ${st.kind}`);
-    row.innerHTML = `<time>${new Date(st.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}</time><span class="x-g ${cls}">${XI[ic]}</span><div class="x-tx">${st.kind === 'say' ? `<div class="x-q md">${md(st.text, r.tickets)}</div>` : esc(st.text)}${st.raw ? `<pre class="x-raw">${esc(st.raw.slice(-6).join('\n').slice(0, 3000))}</pre>` : ''}</div>`;
-    box.append(row);
-  }
-  if (live) box.append(h('div', 'x-step live', `<time></time><span class="x-g"><span class="spin"></span></span><div class="x-tx"><span class="shimmer">${w.waiting ? `Waiting · ${dur(w.waiting)}` : 'Working…'}</span></div>`));
-  p.append(box);
-  p.onscroll = () => { if (S.tab === 'agent') S.agentFollow = p.scrollTop + p.clientHeight >= p.scrollHeight - 40; };
-  requestAnimationFrame(() => { if (S.agentFollow) p.scrollTop = p.scrollHeight; });
-}
 
-function panelTicket(p) {
-  const r = cur(); const t = r?.tickets.get(S.ticket);
-  if (!t) { p.append(h('div', 'empty', 'Pick a ticket in the work tree, the board or a citation in the chat.')); return; }
-  const s = r.streams.get(t.stream);
-  const last = t.attempts?.at(-1);
-  p.append(h('div', '', `<h3>${esc(t.title)}</h3><div class="kv"><span class="status ${t.status}">${esc(t.status)}</span><span><b>${esc(t.id)}</b></span><span style="display:inline-flex;align-items:center;gap:6px"><i class="rdot" style="--rc:${RCOLOR(t.role)}"></i>${esc(ROLE_LABEL[t.role] ?? t.role)}</span><span>${esc(s ? `${s.id} ${s.title}` : t.stream)}</span>${t.deps?.length ? `<span>after ${t.deps.map((d) => `<button class="cite" data-ticket="${esc(d)}">${esc(d)}</button>`).join(' ')}</span>` : ''}${t.difficulty ? `<span>${esc(t.difficulty)}</span>` : ''}</div>${t.note ? `<p class="note" style="margin-top:6px">${esc(t.note)}</p>` : ''}${t.override ? `<p class="note">${esc(t.override)}</p>` : ''}`));
-  p.append(h('h4', '', 'Brief'), h('div', 'md', md(t.brief, r.tickets)));
-  if (t.deliverable) p.append(h('div', 'kv', `<span>Deliverable: <b>${esc(t.deliverable)}</b></span>`));
+  // Grouped plain-English steps with commands behind toggle
+  if (activeAg) {
+    const raw = !!S.showRaw;
+    const th = h('div', 'x-tlh', `<span class="x-lbl">What it did</span><label><input type="checkbox" ${raw ? 'checked' : ''}> Show commands</label>`);
+    th.querySelector('input').onchange = (e) => { S.showRaw = e.target.checked; schedule(); };
+    p.append(th);
+    const box = h('div', `x-tl${raw ? ' raw' : ''}`);
+    const steps = stepsOfAgent(activeAg).slice(-120);
+    if (!steps.length) box.append(h('div', 'empty', live ? 'Starting…' : 'Nothing logged.'));
+    for (const st of steps) {
+      const ic = st.kind === 'say' ? 'say' : st.kind === 'err' ? 'alert' : st.kind === 'start' ? 'play' : STEP_ICON[st.kind] ?? 'run';
+      const cls = st.kind === 'err' ? 'bad' : st.kind === 'wait' ? 'warn' : st.kind === 'test' ? 'ok' : 'mute';
+      const row = h('div', `x-step ${st.kind}`);
+      row.innerHTML = `<time>${clock(st.t)}</time><span class="x-g ${cls}">${XI[ic]}</span><div class="x-tx">${st.kind === 'say' ? `<div class="x-q md">${md(st.text, r.tickets)}</div>` : esc(st.text)}${st.raw ? `<pre class="x-raw">${esc(st.raw.slice(-6).join('\n').slice(0, 3000))}</pre>` : ''}</div>`;
+      box.append(row);
+    }
+    if (live) box.append(h('div', 'x-step live', `<time></time><span class="x-g"><span class="spin"></span></span><div class="x-tx">${w.waiting ? `Waiting · ${dur(w.waiting)}` : 'Working…'}</div>`));
+    p.append(box);
+  }
+
+  // Acceptance criteria & brief
+  if (t.acceptance?.length) {
+    const crit = (att ?? attempts.at(-1))?.review?.criteria ?? [];
+    const ul = h('ul', 'crit');
+    t.acceptance.forEach((a, i) => { const c = crit.find((x) => x.n === i + 1); ul.append(h('li', '', `<span class="m ${c ? (c.met ? 'y' : 'n') : ''}">${c ? (c.met ? '✓' : '✗') : '○'}</span><span>${esc(a)}${c?.note ? `<small>${esc(c.note)}</small>` : ''}</span>`)); });
+    p.append(h('h4', '', 'Acceptance criteria'), ul);
+  }
+  if (t.brief) p.append(h('h4', '', 'Brief'), h('div', 'md', md(t.brief, r.tickets)));
   if (t.files?.length) p.append(h('div', 'kv', `<span>Files: <b class="mono">${t.files.map(esc).join(', ')}</b></span>`));
-  const crit = last?.review?.criteria ?? [];
-  const ul = h('ul', 'crit');
-  t.acceptance.forEach((a, i) => { const c = crit.find((x) => x.n === i + 1); ul.append(h('li', '', `<span class="m ${c ? (c.met ? 'y' : 'n') : ''}">${c ? (c.met ? '✓' : '✗') : '○'}</span><span>${esc(a)}${c?.note ? `<small>${esc(c.note)}</small>` : ''}</span>`)); });
-  p.append(h('h4', '', 'Acceptance criteria'), ul);
 
-  p.append(h('h4', '', `Attempts${t.attempts?.length ? ` · ${t.attempts.length}` : ''}`));
-  if (!t.attempts?.length) p.append(h('div', 'empty', t.status === 'waiting' ? 'Waiting on its dependencies.' : 'Not started yet.'));
-  for (const a of [...(t.attempts ?? [])].reverse()) {
-    const d = h('div', 'attempt');
-    d.innerHTML = `<header><b>Attempt ${a.n}</b>${acctChip(a.account, a.harness)}</header><div class="md">${md(a.summary, r.tickets)}</div>${a.evidence?.length ? `<ul class="ev">${a.evidence.map((e) => `<li>${esc(e.claim)} <span class="mono" style="color:var(--text-3)">— ${inline(e.source)}</span></li>`).join('')}</ul>` : ''}${a.artifacts?.length ? `<div class="kv"><span>Artifacts: <b class="mono">${a.artifacts.map(esc).join(', ')}</b></span></div>` : ''}`;
-    if (a.review) d.append(h('div', 'rv', `<header><span class="kind ${a.review.verdict}">${esc(a.review.verdict)}</span><b>${a.review.score}/10</b> reviewed by ${acctChip(a.review.account, a.review.harness)}</header><div class="md">${md(a.review.feedback, r.tickets)}</div>`));
-    p.append(d);
-  }
-  const live = [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`) && a.status === 'running').at(-1) ?? [...r.agents.values()].filter((a) => a.id.startsWith(`${t.id}.`)).at(-1);
-  if (live) {
-    p.append(h('h4', '', `Log · ${esc(live.id)} ${live.status === 'running' ? '(live)' : ''}`));
-    const log = h('div', 'log');
-    log.innerHTML = live.logs.slice(-60).map((l) => `<div class="${l.k === 'tool' ? 'tool' : l.k === 'err' ? 'err' : ''}">${esc(l.x)}</div>`).join('') || 'No output yet.';
-    p.append(log); requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
-  }
+  // Manual override
   if (r.status === 'running' || ['rejected', 'blocked', 'failed'].includes(t.status)) {
     const act = h('div', 'actions');
     const note = h('input'); note.placeholder = 'Note for the author or reviewer'; note.id = 'ticketNote';
@@ -1274,6 +1757,44 @@ function panelTicket(p) {
     act.append(note, mk('Accept', 'ok', 'accept'), mk('Rework', '', 'revise'), mk('Reject', 'bad', 'reject'));
     p.append(h('h4', '', 'Your call'), act);
   }
+}
+
+/** Standalone agent inspector (for Director or Lead agents not attached to a specific ticket). */
+function panelStandaloneAgent(p) {
+  const r = cur(); const a = r?.agents.get(S.agent) ?? r?.agents.get(`${S.agent}~`);
+  if (!a) { p.append(h('div', 'empty', 'Click a working agent in the Now bar or any task to inspect it here.')); return; }
+  const live = a.status === 'running' && r.status === 'running';
+  const d = doing(r, a); const w = nowOf(a); const where = placeOf(a);
+  const said = a.logs.filter((l) => l.k === 'text').map((l) => ({ t: l.t, x: prose(l.x) })).filter((l) => l.x && !/^\s*[{[]/.test(l.x)).at(-1);
+  const head = h('div', 'x-ph');
+  head.innerHTML = `<div class="x-role">${esc([d.who, a.model ?? HSHORT[a.harness] ?? a.harness].filter(Boolean).join(' · '))}</div><h3>${esc(d.what ?? a.title ?? a.id)}</h3>
+    <div class="x-facts"><span class="x-tag${where ? ' acc' : ''}">${esc(where ?? 'This machine')}</span><span class="x-tag" ${live ? `data-since="${a.t}"` : ''}>${dur((a.t1 ?? Date.now()) - a.t)}</span>${a.account ? `<span class="x-tag">${esc(a.account.replace(/~$/, ''))}</span>` : ''}${live ? (w.waiting ? `<span class="x-tag warn">Waiting ${dur(w.waiting)}</span>` : '<span class="x-tag ok">Working</span>') : `<span class="x-tag">${esc(a.status)}</span>`}</div>
+    ${said ? `<div class="x-said"><div class="x-lbl">In its own words · ${clock(said.t)}</div><div class="md">${md(said.x.length > 500 ? `${said.x.slice(0, 500)}…` : said.x, r.tickets)}</div></div>` : ''}`;
+  const acts = h('div', 'x-pacts');
+  if (live) {
+    const b = h('button', 'ghost', 'Hand over'); b.type = 'button';
+    b.onclick = () => call('POST', '/api/org/agent/handover', { runId: r.id, agentId: a.id }).then(() => toast('Handing over…', false)).catch((e) => toast(e.message));
+    acts.append(b);
+  }
+  const cp = h('button', 'ghost', 'Copy log'); cp.type = 'button';
+  cp.onclick = () => navigator.clipboard.writeText(a.logs.map((l) => `${l.k === 'tool' ? '$ ' : l.k === 'err' ? '! ' : ''}${l.x}`).join('\n')).then(() => toast('Copied', false));
+  acts.append(cp); head.append(acts);
+  if (a.error && !live) head.append(h('div', 'agerr', esc(a.error)));
+  p.append(head);
+  const raw = !!S.showRaw;
+  const th = h('div', 'x-tlh', `<span class="x-lbl">What it did</span><label><input type="checkbox" ${raw ? 'checked' : ''}> Show commands</label>`);
+  th.querySelector('input').onchange = (e) => { S.showRaw = e.target.checked; schedule(); };
+  p.append(th);
+  const box = h('div', `x-tl${raw ? ' raw' : ''}`);
+  for (const st of stepsOfAgent(a).slice(-120)) {
+    const ic = st.kind === 'say' ? 'say' : st.kind === 'err' ? 'alert' : st.kind === 'start' ? 'play' : STEP_ICON[st.kind] ?? 'run';
+    const cls = st.kind === 'err' ? 'bad' : st.kind === 'wait' ? 'warn' : st.kind === 'test' ? 'ok' : 'mute';
+    const row = h('div', `x-step ${st.kind}`);
+    row.innerHTML = `<time>${clock(st.t)}</time><span class="x-g ${cls}">${XI[ic]}</span><div class="x-tx">${st.kind === 'say' ? `<div class="x-q md">${md(st.text, r.tickets)}</div>` : esc(st.text)}${st.raw ? `<pre class="x-raw">${esc(st.raw.slice(-6).join('\n').slice(0, 3000))}</pre>` : ''}</div>`;
+    box.append(row);
+  }
+  if (live) box.append(h('div', 'x-step live', `<time></time><span class="x-g"><span class="spin"></span></span><div class="x-tx">${w.waiting ? `Waiting · ${dur(w.waiting)}` : 'Working…'}</div>`));
+  p.append(box);
 }
 
 const COLUMNS = [['To do', ['queued', 'waiting', 'paused']], ['In progress', ['working', 'rework']], ['In review', ['review']], ['Accepted', ['accepted']], ['Rejected', ['rejected', 'failed', 'blocked']], ['Dropped', ['dropped']]];
@@ -1294,7 +1815,7 @@ function panelBoard(p) {
     if (!items.length) continue;
     const col = h('div', 'col', `<h5><span>${label}</span><span>${items.length}</span></h5>`);
     for (const t of items) {
-      const c = h('button', 'tcard', `<div><span class="id"><span class="dot ${t.status}"></span>${esc(t.id)} · ${esc(t.stream)}</span></div><div>${esc(t.title)}</div><div class="rl" style="--rc:${RCOLOR(t.role)}">${esc(ROLE_LABEL[t.role])}${t.attempts?.length > 1 ? ` · attempt ${t.attempts.length}` : ''}${t.score != null ? ` · ${t.score}/10` : ''}</div>`);
+      const c = h('button', 'bcard', `<div><span class="id"><span class="dot ${t.status}"></span>${esc(t.id)} · ${esc(t.stream)}</span></div><div>${esc(t.title)}</div><div class="rl">${esc(ROLE_LABEL[t.role])}${t.attempts?.length > 1 ? ` · attempt ${t.attempts.length}` : ''}${t.score != null ? ` · ${t.score}/10` : ''}</div>`);
       c.type = 'button'; c.onclick = () => openTicket(t.id); col.append(c);
     }
     board.append(col);
@@ -1305,7 +1826,7 @@ function panelBoard(p) {
 function rosterAccounts(role) {
   const rr = (S.rosterDraft ?? S.roster)?.roles?.[role];
   const all = [...S.accounts.values()].filter((a) => a.enabled !== false);
-  return rr?.accounts?.length ? all.filter((a) => rr.accounts.includes(a.id)) : all;
+  return all.filter((a) => (rr?.accounts?.length ? rr.accounts.includes(a.id) : !rr?.harnesses?.length || rr.harnesses.includes(a.harness)));
 }
 
 function panelTeam(p) {
@@ -1381,8 +1902,9 @@ const ICON = {
   file: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.75h5l3.25 3.25v8.25c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1V2.75c0-.55.45-1 1-1z"/><path d="M9 1.75V5h3.25"/></svg>',
 };
 const EXT_TINT = { md: '#8b9cff', py: '#6fa8dc', js: '#d9c26b', mjs: '#d9c26b', ts: '#6fa8dc', tsx: '#6fa8dc', json: '#6cc59a', toml: '#c79a6b', yml: '#c79a6b', yaml: '#c79a6b', sh: '#6cc59a', cu: '#a08ce0', cpp: '#a08ce0', c: '#a08ce0', h: '#a08ce0', rs: '#d4896b', go: '#5fb3a6', html: '#d4896b', css: '#7fa6d9', ipynb: '#d9a35b', txt: '#8a8a93', csv: '#6cc59a', tsv: '#6cc59a', pdf: '#e27d7d', zip: '#8a8a93' };
-function renderFiles() {
-  const box = $('#fileTree'); box.innerHTML = '';
+function renderFiles(target) {
+  const box = target ?? $('#fileTree'); if (!box) return;
+  box.innerHTML = '';
   const walk = (path, into) => {
     const entries = S.files.get(path);
     if (!entries) { into.append(h('div', 'empty', 'Loading…')); return; }
@@ -1395,7 +1917,7 @@ function renderFiles() {
         `<span class="car">${e.dir ? ICON.chev : ''}</span><span class="ic" style="${e.dir ? '' : `color:${EXT_TINT[ext] ?? 'var(--text-3)'}`}">${e.dir ? ICON.folder : ICON.file}</span><span class="nm">${esc(e.name)}</span><span class="sz">${e.dir ? '' : fmtSize(e.size)}</span>`);
       row.type = 'button'; row.title = full;
       row.onclick = () => {
-        if (e.dir) { if (open) S.fopen.delete(full); else { S.fopen.add(full); if (!S.files.has(full)) loadDir(full); } renderFiles(); }
+        if (e.dir) { if (open) S.fopen.delete(full); else { S.fopen.add(full); if (!S.files.has(full)) loadDir(full); } $('#panel').dataset.file = '__stale'; schedule(); }
         else openFile(full);
       };
       into.append(row);
@@ -1408,22 +1930,30 @@ async function openFile(path) {
   if (!S.ftabs.includes(path)) S.ftabs.push(path);
   S.factive = path; S.tab = 'files'; S.panel = true;
   try { S.fcache.set(path, await call('GET', `/api/file?path=${encodeURIComponent(path)}`)); } catch (e) { S.fcache.set(path, { error: e.message }); }
-  $('#panel').dataset.file = '__stale'; renderFiles(); schedule();
+  $('#panel').dataset.file = '__stale'; schedule();
 }
 function panelFiles(p) {
-  p.dataset.file = S.factive ?? '';
-  if (!S.ftabs.length) { p.append(h('div', 'empty', 'Open a file from the tree on the left.')); return; }
-  const tabs = h('div', 'ftabs');
-  for (const f of S.ftabs) {
-    const b = h('button', f === S.factive ? 'on' : '', `<span>${S.fedit?.path === f && S.fedit.dirty ? '● ' : ''}${esc(f.split('/').pop())}</span><span class="x" aria-label="Close">×</span>`); b.type = 'button'; b.title = f;
-    b.onclick = (ev) => {
-      if (ev.target.classList.contains('x')) { S.ftabs = S.ftabs.filter((x) => x !== f); if (S.factive === f) S.factive = S.ftabs.at(-1) ?? null; }
-      else S.factive = f;
-      p.dataset.file = '__stale'; schedule();
-    };
-    tabs.append(b);
+  p.dataset.file = S.factive ?? '__tree';
+  if (S.ftabs.length) {
+    const tabs = h('div', 'ftabs');
+    const browse = h('button', !S.factive ? 'on' : '', 'Browse'); browse.type = 'button';
+    browse.onclick = () => { S.factive = null; p.dataset.file = '__stale'; schedule(); };
+    tabs.append(browse);
+    for (const f of S.ftabs) {
+      const b = h('button', f === S.factive ? 'on' : '', `<span>${S.fedit?.path === f && S.fedit.dirty ? '● ' : ''}${esc(f.split('/').pop())}</span><span class="x" aria-label="Close">×</span>`); b.type = 'button'; b.title = f;
+      b.onclick = (ev) => {
+        if (ev.target.classList.contains('x')) { S.ftabs = S.ftabs.filter((x) => x !== f); if (S.factive === f) S.factive = S.ftabs.at(-1) ?? null; }
+        else S.factive = f;
+        p.dataset.file = '__stale'; schedule();
+      };
+      tabs.append(b);
+    }
+    p.append(tabs);
   }
-  p.append(tabs);
+  if (!S.factive) {
+    const tree = h('div', 'ftree'); tree.id = 'fileTree';
+    renderFiles(tree); p.append(tree); return;
+  }
   const f = S.fcache.get(S.factive);
   if (!f) { p.append(h('div', 'empty', 'Loading…')); return; }
   if (f.error || f.binary) { p.append(h('div', 'empty', esc(f.error ?? 'Binary file; not shown.'))); return; }
@@ -1645,7 +2175,7 @@ const COMMANDS = [
     try { await call('POST', '/api/org/budget', { runId: r.id, budget: v }); toast(v ? `This chat is capped at $${v}` : 'Budget removed', false); } catch (e) { toast(e.message); }
   } },
   { name: 'notify', args: 'on|off', hint: 'Desktop notifications for approvals, finished chats and limits', options: () => ['on', 'off'], run: (a) => { const v = a === 'off' ? 'off' : 'on'; localStorage.setItem('ratchet.notify', v); if (v === 'on') { if ('Notification' in window) Notification.requestPermission().then((p) => toast(p === 'granted' ? 'Notifications on' : 'The browser blocked notifications', p !== 'granted')); } else toast('Notifications off', false); } },
-  { name: 'usage', hint: 'Quota used per account', run: () => openUsage($('#usageBtn')) },
+  { name: 'usage', hint: 'Quota used per account', run: () => openUsagePanel() },
   { name: 'harnesses', hint: 'Connect and manage accounts', run: () => openHarnesses() },
   { name: 'copy', hint: 'Copy the director\'s last message', needsChat: true, run: (a, r) => { const m = [...(r.chat ?? [])].reverse().find((c) => c.from === 'director'); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('Copied', false)); } },
   { name: 'help', hint: 'List the commands', run: () => openSuggest('/', true) },
@@ -1770,9 +2300,9 @@ async function send(given) {
   const r = cur(); $('#send').disabled = true;
   try {
     if (!r) { const j = await call('POST', '/api/org/start', { goal: text, mode: $('#mode').value, independence: $('#indep').value, size: $('#size').value, budget: Number($('#budget').value) || 0 }); select(j.runId); }
-    else await call('POST', '/api/org/say', { runId: r.id, text });
+    else { S.view = 'chat'; S.pendingMsg = { runId: r.id, text, t: Date.now() }; S.jump = true; schedule(); await call('POST', '/api/org/say', { runId: r.id, text }); }
     if (given == null) input.value = ''; S.jump = true; autosize();
-  } catch (e) { toast(e.message); } finally { $('#send').disabled = false; }
+  } catch (e) { S.pendingMsg = null; toast(e.message); } finally { $('#send').disabled = false; schedule(); }
 }
 function autosize() { const t = $('#input'); if (!t.value) { t.style.height = ''; return; } t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, window.innerHeight * 0.3)}px`; }
 
@@ -1791,30 +2321,56 @@ $('#input').addEventListener('input', () => { autosize(); SG.i = 0; openSuggest(
 $('#input').addEventListener('click', () => openSuggest());
 $('#input').addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== $('#input')) closeSuggest(); }, 120));
 $('#wsBtn').onclick = wsMenu;
+$('#sidebarToggle').innerHTML = IC.sidebar;
+const toggleSidebar = (shut = !S.sidebarShut) => { S.sidebarShut = shut; if (!DRAWER.matches) store('ratchet.org.sidebarShut', shut); schedule(); };
+$('#sidebarToggle').onclick = () => toggleSidebar();
+$('#scrim').onclick = () => toggleSidebar(true);
+DRAWER.addEventListener('change', () => { S.sidebarShut = DRAWER.matches || stored('ratchet.org.sidebarShut', false); schedule(); });
+// in the drawer, picking a chat or a tool closes it
+$('.left').addEventListener('click', (e) => { if (DRAWER.matches && e.target.closest('.chat-main, .new-chat-btn, .foot-btn')) toggleSidebar(true); });
+$('#harnessMeters').onclick = (e) => {
+  const hn = e.target.closest('.hm-item')?.dataset.harness;
+  if (S.panel && S.tab === 'usage' && !hn) return closePanel();
+  openUsagePanel();
+  if (hn) requestAnimationFrame(() => $(`#panel .u-harness[data-harness="${hn}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+};
+$('#orgStatusBtn').onclick = (e) => openOrgStatus(e.currentTarget);
+$('#configBtn').onclick = (e) => openConfigPop(e.currentTarget);
 $('#teamBtn').onclick = (e) => openTeamPop(e.currentTarget);
-$('#usageBtn').onclick = (e) => openUsage(e.currentTarget);
 $('#attachBtn').innerHTML = IC.at;
 $('#attachBtn').onclick = () => { const t = $('#input'); const p = t.selectionStart ?? t.value.length; const pre = t.value.slice(0, p); const ins = `${pre && !/\s$/.test(pre) ? ' ' : ''}@`; t.value = pre + ins + t.value.slice(p); t.focus(); t.setSelectionRange(p + ins.length, p + ins.length); SG.i = 0; openSuggest(); };
+$('#newChat').innerHTML = `${IC.plus}<span>New chat</span>`;
 $('#newChat').onclick = () => newChat();
-$('#filesFold').onclick = () => { S.filesShut = !S.filesShut; store('ratchet.org.filesShut', S.filesShut); document.body.classList.toggle('files-shut', S.filesShut); };
-document.body.classList.toggle('files-shut', S.filesShut);
-for (const [sel, ic, label] of [['#harnessBtn', 'plug', 'Harnesses'], ['#usageBtn', 'gauge', 'Usage'], ['[data-open=board]', 'board', 'Board'], ['[data-open=team]', 'team', 'Team'], ['[data-open=report]', 'report', 'Report'], ['#classicLink', 'classic', '']]) $(sel).innerHTML = `${IC[ic]}${label ? `<span>${label}</span>` : ''}`;
-$('#newChat').innerHTML = IC.plus; $('#filesUp').innerHTML = IC.refresh; $('#closePanel').innerHTML = IC.x; $('#filesFold .car').innerHTML = IC.chev;
+$('#usageDrawerBtn').innerHTML = `${IC.gauge}<span>Usage</span>`;
+$('#usageDrawerBtn').onclick = () => (S.panel && S.tab === 'usage' ? closePanel() : openUsagePanel());
+$('#filesDrawerBtn').innerHTML = `${IC.folder}<span>Files</span>`;
+$('#filesDrawerBtn').onclick = () => (S.panel && S.tab === 'files' ? closePanel() : openPanel('files', () => { S.factive = null; }));
+$('#harnessBtn').innerHTML = `${IC.plug}<span>Harnesses</span>`;
+$('#harnessBtn').onclick = () => openHarnesses();
+$('#panelBack').innerHTML = IC.backArrow;
+$('#panelBack').onclick = backPanel;
+$('#closePanel').innerHTML = IC.x;
+$('#closePanel').onclick = closePanel;
 $('#resumeBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/resume', { runId: r.id }).catch((e) => toast(e.message)); };
 $('#stopBtn').onclick = () => { const r = cur(); if (r) call('POST', '/api/org/stop', { runId: r.id }).catch((e) => toast(e.message)); };
-$('#filesUp').onclick = () => { pathIdx = null; S.files.clear(); loadDir(''); for (const f of S.fopen) if (f) loadDir(f); };
-$('#classicLink').href = `/classic?t=${encodeURIComponent(token)}`;
-$('#harnessBtn').onclick = () => openHarnesses();
-$('#closePanel').onclick = closePanel;
 $('#jump').onclick = () => { const t = $('#thread'); t.scrollTo({ top: t.scrollHeight, behavior: 'smooth' }); };
-$('#thread').addEventListener('scroll', () => { const t = $('#thread'); $('#jump').hidden = !cur() || t.scrollHeight - t.scrollTop - t.clientHeight < 120; }, { passive: true });
-for (const b of document.querySelectorAll('[data-open]')) b.onclick = () => (S.panel && S.tab === b.dataset.open ? closePanel() : openPanel(b.dataset.open));
-for (const b of document.querySelectorAll('#tabs button[data-tab]')) b.onclick = () => openPanel(b.dataset.tab);
+$('#thread').addEventListener('scroll', () => { const t = $('#thread'); $('#jump').hidden = !cur() || activeView(cur()) !== 'chat' || t.scrollHeight - t.scrollTop - t.clientHeight < 120; }, { passive: true });
+for (const b of document.querySelectorAll('#viewSwitch button[data-view]')) {
+  b.onclick = () => { S.view = b.dataset.view; S.jump = b.dataset.view === 'chat'; schedule(); };
+}
 document.addEventListener('click', (e) => {
   const c = e.target.closest('.cite[data-ticket]'); if (c) { e.preventDefault(); openTicket(c.dataset.ticket); return; }
   const cb = e.target.closest('.cbcopy'); if (cb) navigator.clipboard?.writeText(cb.closest('.codeblk').querySelector('code').textContent).then(() => { cb.innerHTML = IC.check; setTimeout(() => { cb.innerHTML = IC.copy; }, 1200); });
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !S.dialog && S.panel) closePanel(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !S.dialog && S.panel) closePanel();
+  if ((e.metaKey || e.ctrlKey) && e.key === '\\') { e.preventDefault(); toggleSidebar(); }
+  if ((e.metaKey || e.ctrlKey) && cur() && ['1', '2', '3'].includes(e.key)) {
+    e.preventDefault();
+    S.view = { '1': 'progress', '2': 'chat', '3': 'activity' }[e.key];
+    S.jump = S.view === 'chat'; schedule();
+  }
+});
 
 // deep links: #tab=team, #ticket=T3, #run=<id>, #file=path, #open=workspace|harnesses
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -1847,8 +2403,8 @@ function initLayout() {
       ev.preventDefault(); g.setPointerCapture(ev.pointerId); g.classList.add('drag'); document.body.classList.add('resizing', vertical ? 'v' : 'h');
       const left = $('.left').getBoundingClientRect(); const app = $('#app').getBoundingClientRect();
       const move = (m) => {
-        if (k === 'wl') set(m.clientX - app.left - 8 - 4);
-        else if (k === 'wr') set(app.right - 8 - m.clientX - 4);
+        if (k === 'wl') set(m.clientX - app.left);
+        else if (k === 'wr') set(app.right - m.clientX);
         else set(left.bottom - m.clientY - 3);
       };
       const up = () => { g.classList.remove('drag'); document.body.classList.remove('resizing', 'v', 'h'); g.removeEventListener('pointermove', move); save(); };
@@ -1931,7 +2487,9 @@ const home = (p) => (p && S.home ? p.replace(S.home, '~') : p);
 function acctState(a) {
   if (a.checking) return ['Checking…', ''];
   if (a.limitedUntil > Date.now()) return [`Limited until ${clock(a.limitedUntil)}`, 'warn'];
-  if (a.authed === false) return ['Signed out', 'bad'];
+  if (a.authed === false) return [a.api ? a.authMessage ?? 'Key not accepted' : 'Signed out', 'bad'];
+  if (a.api && !a.model) return ['Choose a default model', 'warn'];
+  if (a.api && a.authed === true) return ['Ready', 'ok'];
   if (a.authed === true) return [a.email ? `Signed in · ${a.email}` : 'Signed in', 'ok'];
   return [a.authMessage ?? 'Not checked', ''];
 }
@@ -1952,15 +2510,16 @@ function accountRows(box, { compact = false } = {}) {
     const sw = h('button', 'sw'); sw.type = 'button'; sw.setAttribute('role', 'switch'); sw.setAttribute('aria-checked', String(a.enabled !== false)); sw.title = a.enabled !== false ? 'In use: click to keep work off it' : 'Not in use: click to use it';
     sw.onclick = () => cmd(`account ${a.enabled !== false ? 'disable' : 'enable'} ${a.id}`).catch((e) => toast(e.message));
     const [state, cls] = acctState(a);
-    const who = h('div', 'who2', `<span class="acct" style="--c:${HCOLOR(a.harness)}">${esc(a.id)}</span>${a.label && a.label !== a.harness ? ` <span class="note">${esc(a.label)}</span>` : ''}<small><span class="st ${cls}">${esc(state)}</span> · ${esc(home(a.configDir) || 'default login')}</small>`);
+    const who = h('div', 'who2', `<span class="acct" style="--c:${HCOLOR(a.harness)}">${esc(a.id)}</span>${a.label && a.label !== a.harness ? ` <span class="note">${esc(a.label)}</span>` : ''}<small><span class="st ${cls}">${esc(state)}</span> · ${esc(a.api ? `${a.baseUrl.replace(/^https?:\/\//, '')}${a.model ? ` · ${a.model}` : ''}` : home(a.configDir) || 'default login')}</small>`);
     const ops = h('div', 'ops');
     const mk = (label, fn, cls2 = '') => { const b = h('button', cls2, label); b.type = 'button'; b.onclick = fn; ops.append(b); return b; };
     if (['claude', 'codex', 'antigravity'].includes(a.harness) && a.configDir) mk('Sign in', () => { S.logins[a.id] = { text: '', url: null, done: false }; call('POST', '/api/login', { id: a.id }).catch((e) => toast(e.message)); S.dialog?.render(); schedule(); });
-    if (['claude', 'codex'].includes(a.harness)) mk('Check', () => cmd(`account probe ${a.id}`).catch((e) => toast(e.message))).disabled = !!a.checking;
+    if (a.api) mk('Edit', () => openEndpoint(a));
+    if (a.api || ['claude', 'codex'].includes(a.harness)) mk('Check', () => cmd(`account probe ${a.id}`).catch((e) => toast(e.message))).disabled = !!a.checking;
     // two clicks instead of confirm(): some embedded browsers block native dialogs, which made Remove do nothing
     if (!compact) { const rm = mk('Remove', () => {
       if (rm.dataset.arm) { rm.disabled = true; rm.textContent = 'Removing…'; cmd(`account rm ${a.id}`).catch((e) => { toast(e.message); rm.disabled = false; }); return; }
-      rm.dataset.arm = '1'; rm.textContent = 'Confirm remove'; rm.title = 'Its login folder is left on disk';
+      rm.dataset.arm = '1'; rm.textContent = 'Confirm remove'; rm.title = a.api ? 'Its key is deleted too' : 'Its login folder is left on disk';
       setTimeout(() => { if (rm.isConnected && !rm.disabled) { delete rm.dataset.arm; rm.textContent = 'Remove'; } }, 4000);
     }, 'danger'); }
     const q = a.quota;
@@ -1969,7 +2528,7 @@ function accountRows(box, { compact = false } = {}) {
       const pct = Math.max(0, Math.min(100, Math.round(x.used * 100)));
       meter.append(h('div', `ubar${pct >= 90 ? ' hot' : pct >= 70 ? ' warm' : ''}`, `<span class="nm">${esc(x.name.replace(/_/g, ' '))}</span><span class="utr"><i style="width:${pct}%"></i></span><span class="pc">${pct}%</span><span class="rs">${x.resetsAt ? inTime(x.resetsAt) : ''}</span>`));
     } else if (q?.free) meter.append(h('div', 'unote', `free models · ${fmtTok(q.tokens)} tokens so far`));
-    else meter.append(h('div', 'unote', a.harness === 'claude' ? 'quota shows after its next call' : 'no quota reading yet'));
+    else meter.append(h('div', 'unote', a.api ? 'billed by the provider' : a.harness === 'claude' ? 'quota shows after its next call' : 'no quota reading yet'));
     const extra = [a.usage?.tokens ? `${fmtTok(a.usage.tokens)} tokens this session${a.usage.cost ? ` · $${a.usage.cost.toFixed(2)}` : ''}` : '', a.slotCap ? `runs at most ${a.slotCap} at once for now` : '', a.badModels?.length ? `rejected: ${a.badModels.map((m) => m || 'its default model').join(', ')}` : ''].filter(Boolean);
     if (extra.length) meter.append(h('div', 'unote', esc(extra.join(' · '))));
     who.append(meter);
@@ -2028,6 +2587,9 @@ async function openHarnesses() {
       setTimeout(() => { const id = [...S.accounts.keys()].find((k) => !before.has(k)); if (id && ['claude', 'codex', 'antigravity'].includes(sel.value)) { S.logins[id] = { text: '', url: null, done: false }; call('POST', '/api/login', { id }).catch(() => {}); } }, 300);
     };
     add.append(sel, go); list.append(add);
+    const api = h('div', 'addacct', '<span>Use a model through an API</span>');
+    const ab = h('button', 'btn', 'Add API endpoint'); ab.type = 'button'; ab.onclick = () => openEndpoint();
+    api.append(h('span', 'note', 'OpenAI- or Anthropic-compatible, hosted or on this machine'), ab); list.append(api);
     d.append(list);
     const foot = h('footer', '');
     const n = st.picked.size;
@@ -2048,6 +2610,72 @@ async function openHarnesses() {
   });
   load();
 }
+// ---------- models through an API: provider, key, model ----------
+let presets = null;
+async function openEndpoint(acct = null) {
+  const st = { preset: acct ? null : 'openrouter', name: acct?.harness ?? '', url: acct?.baseUrl ?? '', api: acct?.api ?? 'openai', key: '', env: false, id: acct?.id ?? null, models: null, model: acct?.model ?? '', busy: false, err: null, note: null };
+  try { presets ??= (await call('GET', '/api/harnesses/presets')).presets; } catch (e) { return toast(e.message); }
+  if (acct) call('GET', `/api/models?harness=${encodeURIComponent(acct.harness)}`).then((j) => { st.models = j.models; fill($('#epmodels')); }).catch(() => {});
+  const P = () => presets.find((p) => p.id === st.preset);
+  const back = () => openHarnesses();
+  const fill = (dl) => { if (!dl) return; dl.innerHTML = ''; for (const m of st.models ?? []) { const o = h('option'); o.value = m.id; if (m.label !== m.id) o.label = m.label; dl.append(o); } };
+  const connectIt = async () => {
+    st.busy = true; st.err = null; S.dialog.render();
+    const p = P();
+    try {
+      const j = await call('POST', '/api/harnesses/endpoint', { id: st.id ?? undefined, name: p?.id ?? st.name.trim().toLowerCase(), baseUrl: (p ? p.baseUrl : st.url.trim()) || undefined, api: p?.api ?? st.api, key: st.key.trim() || undefined, keyEnv: st.env && p?.keyEnv ? p.keyEnv : undefined });
+      st.id = j.id; st.name = j.harness; st.key = ''; st.models = j.models; S.models?.delete(j.harness); st.model ||= j.model ?? '';
+      if (j.ok === false) st.err = j.message; else { st.done = true; st.note = j.message ?? (j.models.length ? `Connected. ${j.models.length} model${j.models.length === 1 ? '' : 's'} available.` : 'Connected.'); }
+    } catch (e) { st.err = e.message; }
+    st.busy = false; if (S.dialog?.kind === 'endpoint') S.dialog.render();
+  };
+  const finish = async () => {
+    const m = st.model.trim(); if (!m) { st.err = 'Choose the model it should run.'; return S.dialog.render(); }
+    try { await call('POST', '/api/account/model', { id: st.id, model: m }); } catch (e) { st.err = e.message; return S.dialog.render(); }
+    toast(`${st.name} runs ${m}. Give it a role under Team.`, false); back();
+  };
+  dialog('endpoint', acct ? `Edit ${acct.id}` : 'Add an API endpoint', (d) => {
+    const f = h('form', 'epform'); f.autocomplete = 'off';
+    const field = (label, el, hint) => { const l = h('label', 'epf', `<span>${esc(label)}</span>`); l.append(el); if (hint) l.append(h('small', '', esc(hint))); f.append(l); return el; };
+    const input = (k, ph, type = 'text') => { const i = h('input'); i.type = type; i.value = st[k]; i.placeholder = ph; i.spellcheck = false; i.autocomplete = type === 'password' ? 'new-password' : 'off'; i.oninput = () => { st[k] = i.value; }; return i; };
+    const connected = !!st.done;
+    const p = P();
+    if (!connected) {
+      if (!acct && !st.id) {
+        const sel = h('select');
+        for (const x of [...presets, { id: '', label: 'Another URL' }]) { const o = h('option', '', esc(x.label)); o.value = x.id; o.selected = (st.preset ?? '') === x.id; sel.append(o); }
+        sel.onchange = () => { st.preset = sel.value || null; st.env = false; st.err = null; S.dialog.render(); };
+        field('Provider', sel);
+      }
+      if (p) f.append(h('p', 'note mono', esc(p.baseUrl)));
+      else {
+        if (!st.id) field('Name', input('name', 'my-models'), 'Short name used for roles, for example my-models');
+        field('Base URL', input('url', 'https://api.example.com/v1'), 'Plain http works for this machine and private networks only');
+        const api = h('select'); for (const [v, t] of [['openai', 'OpenAI-compatible (chat completions)'], ['anthropic', 'Anthropic-compatible (messages)']]) { const o = h('option', '', t); o.value = v; o.selected = st.api === v; api.append(o); }
+        api.onchange = () => { st.api = api.value; }; field('API style', api);
+      }
+      if (p?.envSet) { const l = h('label', 'epck'); const ck = h('input'); ck.type = 'checkbox'; ck.checked = st.env; ck.onchange = () => { st.env = ck.checked; S.dialog.render(); }; l.append(ck, h('span', '', `Use the key in <code>${esc(p.keyEnv)}</code>`)); f.append(l); }
+      if (!p?.local && !st.env) field('API key', input('key', acct?.hasKey ? 'Leave empty to keep the current key' : p ? 'Paste the key' : 'Empty if it needs none', 'password'), 'Kept on this machine in a file only you can read');
+    }
+    if (connected || acct) {
+      const inp = input('model', 'Model name'); inp.setAttribute('list', 'epmodels');
+      const dl = h('datalist'); dl.id = 'epmodels'; fill(dl);
+      field('Default model', inp, st.models?.length ? 'Type to search. A role can use another one, set under Team.' : 'This endpoint lists no models; type the name it expects.'); f.append(dl);
+    }
+    if (st.err) { const e = h('p', 'eperr', esc(st.err)); e.setAttribute('role', 'alert'); f.append(e); } else if (st.note) f.append(h('p', 'epok', esc(st.note)));
+    d.append(f);
+    const foot = h('footer', ''); const cancel = h('button', 'ghost', 'Back'); cancel.type = 'button'; cancel.onclick = back;
+    const go = h('button', 'primary', st.busy ? 'Connecting…' : connected ? 'Use this model' : acct ? 'Save' : 'Connect'); go.type = 'button'; go.disabled = st.busy;
+    const act = async () => {
+      if (connected) return finish();
+      if (!acct) return connectIt();
+      if (st.key.trim() || st.url.trim() !== acct.baseUrl || st.api !== acct.api) { await connectIt(); if (st.err) return; }
+      finish();
+    };
+    go.onclick = act; f.onsubmit = (e) => { e.preventDefault(); if (!st.busy) act(); };
+    foot.append(h('span', 'note', ''), cancel, go); d.append(foot);
+  });
+}
 const sig = (cands) => (cands ?? []).filter((c) => !c.account).map((c) => `${c.harness}|${c.configDir ?? ''}`).sort().join(',');
 async function firstRunSetup() {
   if (S.settings.mock) return;
@@ -2062,19 +2690,6 @@ async function firstRunSetup() {
 
 // start up last, once every function and constant above exists
 connect(); loadRoster(); loadDir(''); initLayout();
-// keep the workspace switcher centred over the chat column, whatever the sidebar and panel widths
-// the workspace switcher sits over the middle of the chat, moving aside only when it would run into the top bar's ends
-const placeSwitcher = () => {
-  const c = $('#center').getBoundingClientRect(); const t = $('.top').getBoundingClientRect();
-  const tc = $('.tc'); const w = tc.getBoundingClientRect().width;
-  const kids = (sel) => [...$(sel).children].map((k) => k.getBoundingClientRect()).filter((r) => r.width);
-  const lo = Math.max(t.left, ...kids('.tl').map((r) => r.right)) - t.left + w / 2 + 16;
-  const hi = Math.min(t.right, ...kids('.tr').map((r) => r.left)) - t.left - w / 2 - 16;
-  const want = c.left - t.left + c.width / 2;
-  tc.style.left = `${hi < lo ? want : Math.max(lo, Math.min(hi, want))}px`;
-};
-const placer = new ResizeObserver(placeSwitcher);
-for (const el of ['#center', '.tl', '.tr', '.tc', ...$('.tr').children]) placer.observe(el instanceof Element ? el : $(el));
 
 $('#input').addEventListener('input', () => sendMode());
 

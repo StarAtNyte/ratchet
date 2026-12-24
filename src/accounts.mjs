@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { ENV_KEY, HARNESSES } from './harness.mjs';
 import { detect, sameDir, hasLogin } from './detect.mjs';
+import { cleanEndpoint, keyOf, setKey, probeEndpoint, MODEL_ID } from './endpoints.mjs';
 
 export const HOME = process.env.RATCHET_HOME ?? join(homedir(), '.ratchet');
 const FILE = join(HOME, 'accounts.json');
@@ -14,6 +15,8 @@ export function pub(a) {
   return {
     id: a.id, harness: a.harness, label: a.label ?? null, bin: a.bin ?? null, enabled: a.enabled !== false, model: a.model ?? null, status: a.status, load: a.load, limitedUntil: a.limitedUntil,
     task: a.task, done: a.done, failed: a.failed, authed: a.authed, quota: a.quota ?? null, usage: a.usage ?? null, slotCap: a.slotCapUntil > Date.now() ? a.slotCap : null, badModels: [...(a.badModels ?? [])], checking: !!a.checking, authMessage: a.authMessage ?? null, email: a.email, plan: a.plan, configDir: a.configDir,
+    // an API endpoint says where it is and whether it has a key, never the key
+    ...(a.api ? { api: a.api, baseUrl: a.baseUrl, keyEnv: a.keyEnv ?? null, hasKey: !!keyOf(a) } : {}),
   };
 }
 
@@ -74,7 +77,7 @@ export class AccountPool {
     const existing = new Map(this.accounts.map((a) => [a.id, a]));
     this.accounts = saved.map((entry) => {
       const a = existing.get(entry.id);
-      if (a && a.harness === entry.harness && a.configDir === entry.configDir) { a.enabled = entry.enabled !== false; a.model = entry.model || null; a.label = entry.label ?? null; a.bin = entry.bin ?? null; a.limitedUntil = Math.max(a.limitedUntil || 0, entry.limitedUntil || 0); return a; }
+      if (a && a.harness === entry.harness && a.configDir === entry.configDir) { a.enabled = entry.enabled !== false; a.model = entry.model || null; a.label = entry.label ?? null; a.bin = entry.bin ?? null; if (entry.api) Object.assign(a, { api: entry.api, baseUrl: entry.baseUrl, keyEnv: entry.keyEnv ?? null }); a.limitedUntil = Math.max(a.limitedUntil || 0, entry.limitedUntil || 0); return a; }
       const restored = fresh(entry);
       if (restored.harness === 'codex') Object.assign(restored, codexIdentity(restored.configDir));
       return restored;
@@ -83,7 +86,7 @@ export class AccountPool {
 
   save() {
     if (this.mock) return;
-    this.writeRegistry(this.accounts.map(({ id, harness, configDir, enabled, limitedUntil, model, label, bin }) => ({ id, harness, configDir, ...(label ? { label } : {}), ...(bin ? { bin } : {}), enabled: enabled !== false, model: model || null, limitedUntil: limitedUntil > Date.now() ? limitedUntil : 0 })));
+    this.writeRegistry(this.accounts.map(({ id, harness, configDir, enabled, limitedUntil, model, label, bin, api, baseUrl, keyEnv }) => ({ id, harness, configDir, ...(api ? { api, baseUrl, ...(keyEnv ? { keyEnv } : {}) } : {}), ...(label ? { label } : {}), ...(bin ? { bin } : {}), enabled: enabled !== false, model: model || null, limitedUntil: limitedUntil > Date.now() ? limitedUntil : 0 })));
   }
 
   list() { return this.accounts; }
@@ -133,10 +136,49 @@ export class AccountPool {
     return a;
   }
 
+  /** Add an API endpoint, or change the one with this id. The key goes to its own file, never into the registry. */
+  saveEndpoint(input, id = null) {
+    this.syncRegistry();
+    let a = id ? this.get(id) : null;
+    if (id && !a?.api) throw new Error(`no such endpoint: ${id}`);
+    // a change names only what is different; the provider name stays, since roles refer to it
+    if (a) input = { api: a.api, baseUrl: a.baseUrl, keyEnv: a.keyEnv, label: a.label, ...Object.fromEntries(Object.entries(input).filter(([, v]) => v != null)), name: a.harness };
+    const e = cleanEndpoint(input, HARNESSES);
+    // one API style and URL per name: a role that picks this name must always get the same provider
+    const kin = this.accounts.find((x) => x.harness === e.name && x !== a);
+    if (kin && (kin.api !== e.api || kin.baseUrl !== e.baseUrl)) throw new Error(`"${e.name}" already points at ${kin.baseUrl}; give this endpoint another name.`);
+    const fields = { api: e.api, baseUrl: e.baseUrl, keyEnv: e.keyEnv, model: e.model ?? a?.model ?? null, label: e.label };
+    if (a) {
+      // a stored key belongs to the host it was given for
+      if (a.baseUrl !== e.baseUrl && !e.key && !this.mock) setKey(a.id, null);
+      Object.assign(a, fields, { authed: null, authMessage: null });
+    } else {
+      let i = this.accounts.filter((x) => x.harness === e.name).length + 1;
+      while (this.get(`${e.name}-${i}`)) i++;
+      a = fresh({ id: `${e.name}-${i}`, harness: e.name, configDir: null, ...fields });
+      this.accounts.push(a);
+    }
+    if (!this.mock && (e.key || !id)) setKey(a.id, e.key || null);
+    this.save(); this.publish(a);
+    return a;
+  }
+
+  /** Check an endpoint for free (it only lists models). */
+  async probe(a) {
+    a.checking = true; this.publish(a);
+    const r = this.mock ? { ok: true, message: null, models: [] } : await probeEndpoint(a);
+    a.checking = false; a.authed = r.ok; a.authMessage = r.message;
+    // a server with a single model leaves nothing to choose
+    if (!a.model && r.models.length === 1) { a.model = r.models[0].id; this.save(); }
+    this.publish(a);
+    return r;
+  }
+
   remove(id) {
     this.syncRegistry();
     const i = this.accounts.findIndex((a) => a.id === id);
     if (i < 0) return false;
+    if (this.accounts[i].api && !this.mock) setKey(id, null);
     this.accounts.splice(i, 1);
     this.save();
     this.emit({ kind: 'account.remove', id });
@@ -157,8 +199,8 @@ export class AccountPool {
     this.syncRegistry();
     const account = this.get(id);
     if (!account) return false;
-    if (!['claude', 'codex'].includes(account.harness)) throw new Error('Model selection is not supported for this provider');
-    if (model && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(model)) throw new Error('Enter a valid model name');
+    if (!account.api && !['claude', 'codex'].includes(account.harness)) throw new Error('Model selection is not supported for this provider');
+    if (model && !MODEL_ID.test(model)) throw new Error('Enter a valid model name');
     account.model = model || null;
     this.save(); this.publish(account); return true;
   }
@@ -172,6 +214,7 @@ export class AccountPool {
   }
 
   loginHint(a) {
+    if (a.api) return a.keyEnv ? `set ${a.keyEnv}` : `ratchet models key ${a.id}`;
     if (a.harness === 'claude') return `CLAUDE_CONFIG_DIR=${a.configDir} claude   # then run /login`;
     if (a.harness === 'antigravity') return a.configDir ? 'sign in from the account panel (Google sign-in)' : 'uses the Antigravity app sign-in on this machine';
     if (a.harness !== 'codex') return `${ENV_KEY[a.harness] ? ENV_KEY[a.harness] + '=' + a.configDir + ' ' : ''}${a.harness}   # sign in once; isolation for this harness is unverified`;

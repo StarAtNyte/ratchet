@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Terminal first, and models through an API
+- **Changed:** `ratchet` now opens in the terminal; `ratchet web` opens the browser. Both use the same background server and the same chats. `ratchet run "<goal>"` does one goal and exits. A link or script that relied on `ratchet` opening the browser needs `ratchet web`.
+- Models through API endpoints: `ratchet models add`, or Harnesses → Add API endpoint. OpenAI- and Anthropic-compatible, hosted or local, each its own model family for roles, failover and independent review. Ratchet runs the agent loop (shell, read, write, edit). Keys stay in a file only you can read.
+- `ratchet team <role> <harness[:model]>` and `/team` set who plays a role from the terminal.
+- Opening the page with a long history is about 2.5 times faster (1.2 s to 0.45 s with 26,000 events): the past arrives in batches.
+- The page: fonts are served by Ratchet itself (the page's own security policy blocked the old ones), menus and lists line up, and it works on narrow windows and phones.
+
 ### Organisation mode
 - Ratchet shutting down (ratchet stop, a restart, Ctrl+C) leaves running chats interrupted, not stopped, so the next start resumes them; before, a restart within seconds of another marked them stopped and they never came back.
 - Writing to a stopped chat that has unfinished tickets resumes them (your message goes to the team) instead of planning a whole new cycle on top; the chat box says which it will do. Unfinished tickets of an earlier cycle are marked superseded when a new cycle starts, so they no longer count as in flight.

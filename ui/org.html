@@ -5,82 +5,92 @@
 <meta name="description" content="Ratchet: an AI organisation of coding agents across your accounts — a director, project leads, researchers, engineers and reviewers.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Ratchet</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23ededef' stroke-width='4' stroke-dasharray='5 3'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='none' stroke='%23eaecef' stroke-width='4' stroke-dasharray='5 3'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/org.css">
 </head>
 <body>
 <div id="app">
   <header class="top">
     <div class="tl">
+      <button type="button" class="icon" id="sidebarToggle" title="Toggle sidebar (⌘\)" aria-label="Toggle sidebar"></button>
       <div class="brand"><span class="cog" aria-hidden="true"></span><span>Ratchet</span></div>
-      <button type="button" class="ghost ib" id="harnessBtn" title="Connect harnesses and accounts"></button>
+      <span class="top-sep" aria-hidden="true">/</span>
+      <button type="button" class="wsbtn" id="wsBtn" aria-haspopup="menu" title="Switch workspace"></button>
     </div>
-    <div class="tc"><button type="button" class="wsbtn" id="wsBtn" aria-haspopup="menu" title="Switch workspace"></button></div>
+
+    <div class="tc" id="runbar" hidden>
+      <h1 id="chatTitle"></h1>
+      <div class="vswitch" id="viewSwitch" role="tablist" aria-label="Run view">
+        <button type="button" role="tab" data-view="progress" aria-selected="true" title="Overview (⌘1)">Overview</button>
+        <button type="button" role="tab" data-view="chat" aria-selected="false" title="Chat with Lead (⌘2)">Chat</button>
+        <button type="button" role="tab" data-view="activity" aria-selected="false" title="Activity log (⌘3)">Log</button>
+      </div>
+    </div>
+
     <div class="tr">
-      <dl class="meters" id="meters"></dl>
       <span class="chip mock" id="mockChip" hidden>Mock</span>
-      <button type="button" class="ghost ib" id="usageBtn" title="Usage of every account"></button>
-      <button type="button" class="ghost ib" data-open="board" title="Tickets board"></button>
-      <button type="button" class="ghost ib" data-open="team" title="Roles, accounts and limits"></button>
-      <button type="button" class="ghost ib" data-open="report" title="Director's report"></button>
-      <a class="ghost ib dim" id="classicLink" href="#" title="Classic swarm view"></a>
+      <button type="button" class="hmeters" id="harnessMeters" title="Harness quotas, accounts & session usage"></button>
+      <button type="button" class="status-pill" id="orgStatusBtn" aria-haspopup="true" title="Run telemetry, team & views"></button>
+      <button type="button" class="ghost" id="resumeBtn" hidden title="Continue where it stopped: accepted work stays, unfinished tasks run again">Resume</button>
+      <button type="button" class="ghost danger" id="stopBtn" hidden>Stop</button>
       <span class="chip" id="conn" title="Connection to the Ratchet server"></span>
     </div>
   </header>
 
-  <aside class="left" aria-label="Chats and files">
+  <aside class="left" aria-label="Chats">
+    <div class="left-top">
+      <button type="button" class="new-chat-btn" id="newChat" title="Start a new chat (⌘N)"></button>
+    </div>
     <section class="pane chatpane">
-      <h2><span>Chats</span><span class="hbtns"><button type="button" class="icon" id="newChat" title="New chat" aria-label="New chat"></button></span></h2>
+      <h2><span>Recent chats</span></h2>
       <nav id="chatTree" class="tree"></nav>
     </section>
-    <div class="gutter h" data-g="hf" role="separator" aria-orientation="horizontal" aria-label="Resize files" tabindex="0"></div>
-    <section class="pane files">
-      <h2><button type="button" class="fold" id="filesFold"><span class="car"></span><span>Files</span></button><span class="hbtns"><button type="button" class="icon" id="filesUp" title="Refresh" aria-label="Refresh files"></button></span></h2>
-      <div id="fileTree" class="ftree"></div>
-    </section>
+    <footer class="left-foot">
+      <button type="button" class="foot-btn" id="usageDrawerBtn" title="Harness usage and account quotas"></button>
+      <button type="button" class="foot-btn" id="filesDrawerBtn" title="Browse workspace files"></button>
+      <button type="button" class="foot-btn" id="harnessBtn" title="Connect harnesses and accounts"></button>
+    </footer>
   </aside>
   <div class="gutter v" data-g="wl" role="separator" aria-orientation="vertical" aria-label="Resize left column" tabindex="0"></div>
 
+  <div class="scrim" id="scrim" aria-hidden="true"></div>
+
   <main class="center" id="center">
-    <div class="runbar" id="runbar" hidden>
-      <h1 id="chatTitle"></h1>
-      <span class="x-phase" id="phaseText"></span>
-      <div class="x-chips" id="chips"></div>
-      <button type="button" class="ghost" id="resumeBtn" hidden title="Continue where it stopped: accepted work stays, unfinished tasks run again">Resume</button>
-      <button type="button" class="ghost danger" id="stopBtn">Stop</button>
-    </div>
-    <div class="x-goal" id="goal" hidden></div>
     <div class="thread" id="thread" aria-live="polite"></div>
     <div class="x-now" id="now" hidden></div>
     <button type="button" class="jump" id="jump" hidden aria-label="Scroll to the latest">↓</button>
     <form class="composer" id="composer">
       <textarea id="input" rows="1" placeholder="Give the organisation a goal…" aria-label="Message"></textarea>
       <div class="row">
-        <label class="sel"><span>Mode</span><select id="mode"></select></label>
         <button type="button" class="ctl" id="attachBtn" title="Reference a workspace file (@path)" aria-label="Reference a file"></button>
-        <label class="sel"><span>Independence</span><select id="indep"><option value="full">Full</option><option value="plan">Approve plans</option></select></label>
-        <label class="sel"><span>Size</span><select id="size"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select></label>
-        <label class="sel"><span>Budget</span><select id="budget"><option value="0" selected>None</option><option value="1">$1</option><option value="5">$5</option><option value="20">$20</option><option value="50">$50</option></select></label>
+        <button type="button" class="ctl cfgbtn" id="configBtn" aria-haspopup="true" title="Run mode, independence, size and budget"></button>
         <button type="button" class="ctl team" id="teamBtn" title="Who plays each role, on which model"></button>
-        <span class="est" id="estimate"></span>
         <span class="hint" id="composerHint"></span>
         <button type="submit" class="send" id="send" aria-label="Send"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
+      </div>
+      <!-- Backing run-config controls, presented inside the Config popover and readable by /commands -->
+      <div class="cfg-backing" hidden>
+        <select id="mode"></select>
+        <select id="indep"><option value="full">Full auto</option><option value="plan">Approve plans</option></select>
+        <select id="size"><option value="quick">Quick</option><option value="standard" selected>Standard</option><option value="deep">Deep</option></select>
+        <select id="budget"><option value="0" selected>No cap</option><option value="1">$1</option><option value="5">$5</option><option value="20">$20</option><option value="50">$50</option></select>
+        <span id="estimate"></span>
       </div>
     </form>
     <div class="below" id="below"></div>
   </main>
-  <div class="gutter v" data-g="wr" role="separator" aria-orientation="vertical" aria-label="Resize side panel" tabindex="0"></div>
+  <div class="gutter v" data-g="wr" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
 
-  <aside class="right" aria-label="Details">
-    <div class="tabs" role="tablist" id="tabs">
-      <button role="tab" data-tab="ticket">Task</button>
-      <button role="tab" data-tab="agent">Agent</button>
-      <button role="tab" data-tab="board">Board</button>
-      <button role="tab" data-tab="team">Team</button>
-      <button role="tab" data-tab="files">Files</button>
-      <button role="tab" data-tab="report">Report</button>
-      <button type="button" class="icon close" id="closePanel" title="Close the panel (Esc)" aria-label="Close panel"></button>
-    </div>
+  <aside class="right" aria-label="Inspector">
+    <header class="panel-head">
+      <button type="button" class="icon" id="panelBack" hidden title="Back" aria-label="Back"></button>
+      <div class="panel-htx">
+        <div class="panel-title" id="panelTitle">Inspector</div>
+        <div class="panel-sub" id="panelSub"></div>
+      </div>
+      <div class="panel-hacts" id="panelActs"></div>
+      <button type="button" class="icon close" id="closePanel" title="Close inspector (Esc)" aria-label="Close inspector"></button>
+    </header>
     <div class="panel" id="panel"></div>
   </aside>
 </div>

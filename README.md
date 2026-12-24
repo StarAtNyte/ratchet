@@ -21,7 +21,7 @@ Ratchet is the wide, fast fan-out layer with a UI. It is the sister tool to [Evi
 
 ## Install
 
-Requires **Node 22+** and at least one harness CLI (`claude`, `codex` or `agy`) that you are already logged in to.
+Requires **Node 22+** and something for the agents to run on: a harness CLI you are logged in to (`claude`, `codex` or `agy`), or a [model behind an API](#models-through-an-api).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/StarAtNyte/ratchet/main/install.sh | sh
@@ -45,19 +45,25 @@ Update by re-running the same one-liner.
 ## Quick start
 
 ```bash
-ratchet --mock                  # simulated agents, burns no quota: try the UI first
-ratchet ~/path/to/workspace     # real agents; opens http://127.0.0.1:7777
+ratchet --mock                  # simulated agents, burns no quota: try it first
+ratchet                         # work in the terminal, in the current folder
+ratchet web                     # the same chats in the browser (http://127.0.0.1:7777)
+ratchet run "make the parser twice as fast"   # one goal, no prompt; prints the result and exits
 ```
 
-Run it from anywhere. With no folder it uses the current directory. Switch workspace at any time from the switcher in the middle of the top bar, with `/cd <folder>` in the chat, or with `dir <path>` in the Terminal. Recent workspaces are remembered in `~/.ratchet/state.json`. A **Mock** chip in the top bar shows when simulated agents are on.
+The terminal and the browser are two views of one Ratchet in the background, so you can start a chat in one and follow it in the other. In the terminal, type a goal to start a chat and type again to talk to its lead. A line that starts with `/` is a command (`/help` lists them: `/chats`, `/status`, `/watch`, `/team`, `/yes`, `/stop`, `/web`, …) and one that starts with `!` runs in the shell. `/quit` leaves; the work goes on.
 
-Flags: `--port <n>`, `--mock`, `--no-open`, `--foreground`. The page URL carries a random token and the server binds to localhost only.
+`ratchet run` takes `-m <mode>`, `--quick` or `--deep`, and `--budget <usd>` before the goal, reads the goal from stdin when none is given, and exits with 0 only when the chat finished. Ctrl+C stops the chat.
 
-On first start Ratchet finds the logins already on the machine and opens **Harnesses** to confirm them. Then type what you want into the chat. A greeting or a question gets a direct answer; a request for work starts the team.
+Run it from anywhere. With no folder it uses the current directory (`ratchet <folder>`, `ratchet web <folder>` for another). Switch workspace at any time from the switcher in the middle of the top bar, with `/cd <folder>` in the chat, or with `dir <path>` in the Terminal. Recent workspaces are remembered in `~/.ratchet/state.json`. A **Mock** chip in the top bar shows when simulated agents are on.
+
+Flags: `--port <n>`, `--mock`, and for `web` also `--no-open` and `--foreground`. The page URL carries a random token and the server binds to localhost only.
+
+On first start Ratchet finds the logins already on the machine; the page opens **Harnesses** to confirm them. Then type what you want into the chat. A greeting or a question gets a direct answer; a request for work starts the team.
 
 ## Running in the background
 
-`ratchet` starts the app detached from your terminal and prints its link: closing the terminal or the browser tab does not stop it or its runs. Research runs keep going round after round, and the optimiser keeps mutating, until you stop them in the app (`stop run`, or `stop all`), run `ratchet stop`, or shut the computer down. `ratchet url` prints the link again; `ratchet --foreground` keeps it attached for debugging.
+`ratchet` and `ratchet web` start one server detached from your terminal: closing the terminal or the browser tab does not stop it or its runs. Research runs keep going round after round, and the optimiser keeps mutating, until you stop them in the app (`stop run`, or `stop all`), run `ratchet stop`, or shut the computer down. `ratchet url` prints the link again; `ratchet web --foreground` keeps it attached for debugging.
 
 To have it start at every login and restart if it crashes:
 
@@ -209,6 +215,30 @@ Custom harness:
 
 **Terms of service.** Running several paid subscriptions side by side may conflict with a provider's terms on circumventing usage limits. Check each provider's terms; that call is yours.
 
+## Models through an API
+
+Any OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/v1/messages`) endpoint can play a role, hosted or on your own machine:
+
+```bash
+ratchet models add                      # pick a provider, type the key (hidden), choose a model
+ratchet models add openrouter           # also: openai, anthropic, google, deepseek, groq, mistral, xai, ollama, lmstudio, vllm
+ratchet models add mine https://llm.example.com/v1 [--api openai|anthropic] [--key-env NAME] [--model id]
+ratchet models                          # endpoints and their state
+ratchet models openrouter qwen          # search what one offers
+ratchet models use openrouter-1 <model> # change its default model
+ratchet models key openrouter-1         # replace its key
+ratchet team engineer openrouter:<model>,claude   # give it a role ("all" for every role)
+```
+
+In the browser: **Harnesses → Add API endpoint**, then pick it under **Team**.
+
+- An API only returns text, so Ratchet runs the agent itself: the model gets a shell, file reading, writing and exact edits, and works until it gives its answer. It needs a model that can call tools.
+- Each provider counts as its own model family, so its work is reviewed by another one, and work moves to and from it on limits like any other account. Adding the same provider twice gives it two keys to spread work over.
+- Keys are kept in `~/.ratchet/keys.json`, readable only by you, or stay in the environment variable you name with `--key-env` (Ratchet's background process must have it). They are never sent to the page, logged, or put in the environment of the commands an agent runs. A key is only sent to the address you gave: redirects are refused, and plain `http` is accepted only for this machine and private networks.
+- API calls are billed by the provider. Ratchet shows tokens for all of them, and cost only where the provider reports it (OpenRouter does), so a budget in dollars cannot stop the others.
+- In `auto` mode the file tools stay inside the workspace, but shell commands are not sandboxed.
+- Local servers often start with a small context window. Raise it (for Ollama, `OLLAMA_CONTEXT_LENGTH=32768` or more), or the model silently loses the start of its task.
+
 ## Add an agent by hand
 
 Open the **Agents** tab and click **+ Add agent**: pick `auto`, `claude`, `codex` or another harness, optionally pin a specific account, name it, and describe the task. It runs on the workspace, joins the current run (or opens its own), shows on the graph, and its result and log are in its details. A pinned account is never swapped for another on failure.
@@ -314,6 +344,7 @@ Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `results.
 | `opt init \| start [goal] \| apply` | Optimise loop |
 | `kernel list \| check \| run` | Kernel optimisation campaigns |
 | `dir [path\|n]`, `dir recent`, `dir mk <path>`, `dir forget <path>` | Show, change, list recent, create-and-switch, or drop a workspace from the list |
+| `models`, `models add\|use\|rm`, `models <name> [text]` | API endpoints and the models they offer |
 | `accounts`, `account add\|login\|probe\|enable\|disable\|rm` | Manage the pool |
 | `runs`, `stop [id\|all]`, `report [id]` | Inspect and control runs |
 | `mode yolo\|auto` | `yolo` (default) = full permissions; `auto` = workspace-write sandbox |
@@ -331,7 +362,7 @@ Output lives in `<workspace>/.ratchet/runs/<id>/opt/`: `archive.json`, `results.
 
 ## Status
 
-Version 1.0. Verified: every unit and integration test in CI; organisation runs end to end with mock agents (planning, tickets, reviews, rework, approvals, conversation answered without planning, team changes from chat, chat rename, pin and delete); the full research round (plan, research, verify, rank, synthesise, judge) and the optimise loop with mock agents; real Claude Code headless and Antigravity calls; a real multi-account research round; sign-in flows for Claude Code and Codex. Not yet verified end to end: a real kernel optimisation on a GPU, `gemini` and `opencode` harnesses, and isolation of a second Antigravity account. Provider limit messages and reset times are parsed on a best-effort basis.
+Version 1.0. Verified: every unit and integration test in CI; organisation runs end to end with mock agents (planning, tickets, reviews, rework, approvals, conversation answered without planning, team changes from chat, chat rename, pin and delete); the full research round (plan, research, verify, rank, synthesise, judge) and the optimise loop with mock agents; real Claude Code headless and Antigravity calls; a real multi-account research round; sign-in flows for Claude Code and Codex. API endpoints are tested against a stand-in server in both API styles, not yet against each provider listed. Not yet verified end to end: a real kernel optimisation on a GPU, `gemini` and `opencode` harnesses, and isolation of a second Antigravity account. Provider limit messages and reset times are parsed on a best-effort basis.
 
 ## Development
 
@@ -340,7 +371,7 @@ npm test          # node --test tests/*.test.mjs
 npm run demo      # ratchet --mock
 ```
 
-Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/org.mjs` (organisation mode: roles, tickets, reviews, the director's triage), `src/detect.mjs` (finds harness logins), `src/models.mjs` (models each harness offers), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend: `org.*` is the main page, `index.html` + `app.js` the classic view).
+Plain ES modules with no build step. Layout: `src/harness.mjs` (CLI/SDK adapters), `src/accounts.mjs` (pool), `src/swarm.mjs` (research orchestration and failover), `src/org.mjs` (organisation mode: roles, tickets, reviews, the director's triage), `src/detect.mjs` (finds harness logins), `src/models.mjs` (models each harness offers), `src/archive.mjs` + `src/optimizer.mjs` (optimise loop), `src/endpoints.mjs` (models through an API: keys, the agent loop, its tools), `src/cli.mjs` + `src/client.mjs` (the terminal interface), `src/server.mjs` + `src/commands.mjs` (web terminal backend), `ui/` (frontend: `org.*` is the main page, `index.html` + `app.js` the classic view).
 
 ## Roadmap
 

@@ -222,8 +222,14 @@ test('when a role\'s harness runs out of quota, its work continues on the others
 
 test('an interrupted chat resumes at ticket level: accepted work stays, no new plan', async () => {
   const { org, events } = setup();
-  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
-  await until(() => [...run.org.tickets.values()].some((t) => t.status === 'accepted') && [...run.org.tickets.values()].some((t) => !['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status)), 90000);
+  // simulated reviews are random: a run can end with nothing accepted while other work is open, so try again then
+  const midway = (r) => { const ts = [...(r.org?.tickets.values() ?? [])]; return ts.some((t) => t.status === 'accepted') && ts.some((t) => !['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status)); };
+  let run;
+  for (let i = 0; i < 6 && !(run && midway(run)); i++) {
+    run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+    await until(() => midway(run) || run.status !== 'running', 90000);
+  }
+  assert.ok(midway(run), 'a run got midway');
   const accepted = [...run.org.tickets.values()].filter((t) => t.status === 'accepted').map((t) => t.id);
   // a crash: work stops mid-flight, the server comes back, the run is marked interrupted and rebuilt from disk
   run.abort.abort();

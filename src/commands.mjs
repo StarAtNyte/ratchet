@@ -5,11 +5,13 @@ import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
 import { mkdirSync } from 'node:fs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
+import { PRESETS } from './endpoints.mjs';
+import { listModels, forgetModels } from './models.mjs';
 import { TEMPLATE } from './optimizer.mjs';
 import { MODES, MODE_IDS, parseMode } from './modes.mjs';
 import { writeFileSync } from 'node:fs';
 
-export const COMMANDS = ['help', 'org', 'team', 'program', 'scores', 'run', 'modes', 'research', 'math', 'score', 'build', 'follow', 'resume', 'opt', 'kernel', 'forge', 'dir', 'accounts', 'account', 'runs', 'stop', 'report', 'mode', 'set', 'clear'];
+export const COMMANDS = ['help', 'org', 'team', 'program', 'scores', 'run', 'modes', 'research', 'math', 'score', 'build', 'follow', 'resume', 'opt', 'kernel', 'forge', 'dir', 'accounts', 'account', 'models', 'runs', 'stop', 'report', 'mode', 'set', 'clear'];
 
 const HELP = [
   ['org [-m mode] [--approve] <goal>', 'start an organisation run: director, leads, researchers, engineers, reviewers'],
@@ -27,6 +29,10 @@ const HELP = [
   ['account probe [id]', 'check which accounts are logged in'],
   ['account enable|disable <id>', 'include or exclude an account from new work'],
   ['account rm <id>', 'remove an account'],
+  ['models [name]', 'API endpoints, or the models one of them offers'],
+  ['models add <provider|name> [url]', `connect models through an API: ${Object.keys(PRESETS).join(', ')}, or any name with a URL [--api openai|anthropic] [--key-env NAME] [--model id]`],
+  ['models use <id> <model>', 'choose the default model of an endpoint'],
+  ['models rm <id>', 'remove an endpoint and its key'],
   ['run [-m mode] <task>', `start a run in a mode (${MODE_IDS.join(', ')}); research is the default`],
   ['research | math | score | build <task>', 'shortcuts for run -m <mode>'],
   ['modes', 'what each mode does'],
@@ -135,9 +141,47 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
       }
       return;
 
+    case 'models': {
+      const [sub, name, ...more] = rest;
+      const ends = pool.list().filter((a) => a.api);
+      if (!sub) {
+        if (!ends.length) return say(`no API endpoints yet. Add one:  models add <${Object.keys(PRESETS).join('|')}>  or  models add <name> <base url>`, 'dim');
+        for (const a of ends) say(`  ${a.id.padEnd(16)} ${(a.model ?? 'no model chosen').padEnd(34)} ${a.authed === true ? 'ready' : a.authMessage ?? 'not checked'}  ${a.baseUrl}`, a.authed === false || !a.model ? 'warn' : 'dim');
+        return;
+      }
+      if (sub === 'add') {
+        const opt = {}; const pos = [];
+        for (let i = 0; i < more.length; i++) { const m = /^--(api|key-env|model|key)$/.exec(more[i]); if (m) opt[m[1]] = more[++i]; else pos.push(more[i]); }
+        // this line is shown in the log of every open page, so a key does not belong in it
+        if ('key' in opt) return say('Do not type a key here: this line is kept in the activity log. Use the Harnesses window, `ratchet models add` in a shell, or --key-env NAME. If that key was real, replace it.', 'err');
+        if (!name) return say('usage: models add <provider|name> [url] [--api openai|anthropic] [--key-env NAME] [--model id]', 'err');
+        const preset = PRESETS[name];
+        const keyEnv = opt['key-env'] ?? (preset?.keyEnv && process.env[preset.keyEnv] ? preset.keyEnv : null);
+        const a = pool.saveEndpoint({ name, baseUrl: pos[0], api: opt.api, keyEnv, model: opt.model });
+        const r = await pool.probe(a);
+        say(`added ${a.id} (${a.baseUrl})${r.message ? `: ${r.message}` : `, ${r.models.length} models`}`, r.ok === false ? 'warn' : 'ok');
+        if (!a.model) say(`choose its model:  models use ${a.id} <model>   (list them: models ${a.harness})`, 'dim');
+        return;
+      }
+      if (sub === 'use') {
+        if (!name || !more[0]) return say('usage: models use <id> <model>', 'err');
+        const a = pool.get(name); if (!a?.api) return say(`no such endpoint: ${name}`, 'err');
+        pool.setModel(name, more[0]); return say(`${name} now runs ${more[0]}`, 'ok');
+      }
+      if (sub === 'rm') { if (!pool.get(name)?.api) return say(`no such endpoint: ${name}`, 'err'); forgetModels(pool.get(name).harness); pool.remove(name); return say(`removed ${name}`, 'ok'); }
+      const h = pool.get(sub)?.harness ?? sub;
+      const models = await listModels(h, pool.list(), { mock: settings.mock });
+      if (!models.length) return say(`no models found for ${h}`, 'warn');
+      const find = [name, ...more].filter(Boolean).join(' ').toLowerCase();
+      const hits = models.filter((m) => !find || `${m.id} ${m.label}`.toLowerCase().includes(find));
+      for (const m of hits.slice(0, 80)) say(`  ${m.id.padEnd(48)} ${m.label === m.id ? '' : m.label}`, 'dim');
+      return say(hits.length > 80 ? `${hits.length} models; narrow them down with  models ${h} <text>` : `${hits.length} model${hits.length === 1 ? '' : 's'}`, 'dim');
+    }
+
     case 'account': {
       const [sub, a1] = rest;
       if (sub === 'add') {
+        if (!HARNESSES.includes(a1) && PRESETS[a1]) return say(`${a1} is an API provider:  models add ${a1}`, 'err');
         if (!HARNESSES.includes(a1)) return say(`usage: account add <${HARNESSES.join('|')}>`, 'err');
         const a = pool.add(a1);
         say(`created ${a.id}${a.configDir ? ` -> ${a.configDir}` : ''}`, 'ok');
@@ -151,7 +195,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
       if (sub === 'login') {
         const a = pool.get(a1);
         if (!a) return say(`no such account: ${a1}`, 'err');
-        if (a.harness !== 'codex') return say(`run in a shell:  ${pool.loginHint(a)}`, 'warn');
+        if (a.harness !== 'codex' || a.api) return say(`run in a shell:  ${pool.loginHint(a)}`, 'warn');
         say(`starting codex device login for ${a.id}…`, 'dim');
         const p = spawn('codex', ['login', '--device-auth'], { env: { ...process.env, ...pool.env(a) } });
         const pipe = (d) => String(d).split('\n').filter(Boolean).forEach((l) => say(`  ${l}`, 'dim'));
@@ -162,7 +206,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
       }
       if (sub === 'probe') {
         const targets = a1 ? [pool.get(a1)].filter(Boolean) : pool.list();
-        await Promise.all(targets.map((a) => new Promise((done) => {
+        await Promise.all(targets.map((a) => (a.api ? pool.probe(a).then(() => say(`  ${a.id}: ${a.authMessage ?? 'ready'}`, a.authed ? 'ok' : 'warn')) : new Promise((done) => {
           if (!['claude', 'codex', 'antigravity'].includes(a.harness)) { a.authed = null; say(`  ${a.id}: no status command; run a task to verify`, 'dim'); return done(); }
           // antigravity has no status command: a one-line prompt is the only reliable check
           const [bin, args] = a.harness === 'claude' ? ['claude', ['auth', 'status']] : a.harness === 'codex' ? ['codex', ['login', 'status']] : ['agy', ['--print=Reply with OK']];
@@ -185,7 +229,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
           };
           p.on('error', () => finish(null, true));
           p.on('close', (code) => finish(code));
-        })));
+        }))));
         return;
       }
       return say('usage: account add|rm|login|probe', 'err');

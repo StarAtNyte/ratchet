@@ -177,6 +177,8 @@ export function runCli(opts) {
 }
 
 function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, addDirs = [] }) {
+  // a model behind an API: Ratchet runs the agent loop itself
+  if (account?.api) return import('./endpoints.mjs').then((m) => m.runEndpoint({ account, env, cwd, prompt, mode, onLog, signal, addDirs }));
   if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model, effort: account?.effort, addDirs });
   if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin, model: account?.model });
   const cmd = account?.bin || 'claude';

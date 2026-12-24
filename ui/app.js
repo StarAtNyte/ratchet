@@ -726,7 +726,7 @@ function connect() {
   const es = new EventSource(`/api/events?t=${encodeURIComponent(token)}`);
   const conn = $('#conn');
   es.onopen = () => { conn.textContent = 'live'; conn.classList.add('on'); };
-  es.onmessage = (m) => apply(JSON.parse(m.data));
+  es.onmessage = (m) => { const e = JSON.parse(m.data); if (e.kind === 'batch') e.events.forEach(apply); else apply(e); };
   es.onerror = () => { conn.textContent = 'offline'; conn.classList.remove('on'); };
 }
 // Replayed events rebuild initial state; already applied events are ignored on reconnect.

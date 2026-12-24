@@ -16,19 +16,25 @@ if (flag('-v') || flag('--version')) {
   process.exit(0);
 }
 if (flag('-h') || flag('--help')) {
-  console.log(`ratchet [folder] [--port 7777] [--mock] [--no-open]
+  console.log(`ratchet [folder]                     work in the terminal: type a goal, talk to the lead
+ratchet web [folder]                 the same in the browser
+ratchet run [options] "<goal>"       one goal without a prompt; prints the result, exit code 0 when it finished
+        -m <mode>  --quick | --deep  --budget <usd>
+ratchet models [add|use|key|rm|<name>]   models through API endpoints (OpenAI- or Anthropic-compatible, hosted or local)
+ratchet team [role harness[:model]]  who plays which role
+ratchet accounts | account ...       logins of the CLI harnesses
+ratchet chats                        chats of every workspace
+ratchet url | stop                   link to, or stop, the running Ratchet
 ratchet service install|uninstall|status|restart|logs
-ratchet url | stop
 
-  Ratchet runs in the background: closing the terminal or the browser does not stop it or its runs.
-  It keeps going until you stop runs in the app, run  ratchet stop , or shut the computer down.
+  Both the terminal and the browser use one Ratchet in the background, so closing either does not stop your chats.
+  It keeps going until you stop them, run  ratchet stop , or shut the computer down.
 
-  folder     workspace the agent swarm works in (default: cwd; as a service: the last workspace)
-  --mock     simulated agents, burns no quota (UI demo / testing)
-  --no-open  do not launch the browser
-  --foreground  stay attached to this terminal (logs here, Ctrl+C stops)
-  service    run Ratchet in the background as a systemd user service (starts at login, restarts on crash)
-  url        print the link to the running Ratchet`);
+  folder        workspace the agents work in (default: the current folder)
+  --port 7777   port of the local server
+  --mock        simulated agents, burns no quota
+  --no-open     web: do not launch the browser
+  --foreground  web: stay attached to this terminal (logs here, Ctrl+C stops)`);
   process.exit(0);
 }
 
@@ -36,7 +42,7 @@ const sh = (cmd, a, opts = {}) => execFileSync(cmd, a, { encoding: 'utf8', stdio
 const urlFile = join(HOME, 'url');
 
 if (args[0] === 'url') {
-  if (!existsSync(urlFile)) { console.error('Ratchet is not running (no url recorded). Start it with: ratchet  or  ratchet service install'); process.exit(1); }
+  if (!existsSync(urlFile)) { console.error('Ratchet is not running (no url recorded). Start it with: ratchet  or  ratchet web'); process.exit(1); }
   console.log(readFileSync(urlFile, 'utf8').trim());
   process.exit(0);
 }
@@ -94,33 +100,35 @@ WantedBy=default.target
     process.exit(0);
   }
 } else if (!flag('--service') && !flag('--foreground')) {
-  // default: run detached so the app outlives this terminal
-  const alive = async () => { try { const u = readFileSync(urlFile, 'utf8').trim(); const r = await fetch(u, { signal: AbortSignal.timeout(1500) }); return r.ok ? u : null; } catch { return null; } };
-  const openUrl = (u) => { if (!flag('--no-open')) spawn('xdg-open', [u], { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); };
-  const running = await alive();
-  const wantDir = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--port')[0];
-  if (running && !wantDir) { console.log(`Ratchet is already running: ${running}`); openUrl(running); process.exit(0); }
-  if (running && wantDir) {
-    let pid = 0; try { pid = Number(readFileSync(join(HOME, 'pid'), 'utf8')); } catch { /* none */ }
-    console.log(`Ratchet is already running; switch folders from inside the app, or run  ratchet stop  first. ${running}`); openUrl(running); process.exit(0);
+  // a client of the background server: the browser with  web , else this terminal
+  const die = (e) => { console.error(e.message); process.exit(1); };
+  const isDir = (d) => existsSync(d) && statSync(d).isDirectory();
+  const port = Number(val('--port', 7777));
+  const { main, openUrl, VERBS } = await import('../src/cli.mjs');
+  if (VERBS.includes(args[0])) {
+    // flags of a verb are its own; only the launcher's are taken out here
+    const rest = args.slice(1).filter((a, i, l) => a !== '--mock' && a !== '--port' && l[i - 1] !== '--port');
+    process.exitCode = await main({ verb: args[0], rest, dir: process.cwd(), port, mock: flag('--mock') }).catch(die);
+    process.exit();
   }
-  mkdirSync(HOME, { recursive: true });
-  try { rmSync(urlFile, { force: true }); } catch { /* none */ }
-  const { openSync } = await import('node:fs');
-  const out = openSync(join(HOME, 'server.log'), 'a');
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...args, '--foreground', '--no-open'], { cwd: process.cwd(), detached: true, stdio: ['ignore', out, out] });
-  child.unref();
-  for (let i = 0; i < 40; i++) {
-    await new Promise((r) => setTimeout(r, 150));
-    const u = existsSync(urlFile) ? readFileSync(urlFile, 'utf8').trim() : '';
-    if (u) { console.log(`Ratchet is running in the background (pid ${child.pid}).\n  open  ${u}\n  stop  ratchet stop\n  logs  ${join(HOME, 'server.log')}`); openUrl(u); process.exit(0); }
+  const web = args[0] === 'web';
+  const want = (web ? args.slice(1) : args).filter((a, i, l) => !a.startsWith('-') && l[i - 1] !== '--port')[0];
+  const dir = want ? resolve(want) : process.cwd();
+  if (!isDir(dir)) die(new Error(`not a folder: ${dir}${want && !want.includes('/') ? `   (to start work:  ratchet run "${args.join(' ')}")` : ''}`));
+  if (!web) { await main({ dir, explicitDir: !!want, port, mock: flag('--mock') }).catch(die); process.exit(); }
+  const { running, start } = await import('../src/client.mjs');
+  let link = await running();
+  if (link) console.log(`Ratchet is already running: ${link}${want ? '\nSwitch folders from inside the app, or run  ratchet stop  first.' : ''}`);
+  else {
+    const s = await start({ dir, port, mock: flag('--mock') }).catch(die); link = s.link;
+    console.log(`Ratchet is running in the background (pid ${s.pid}).\n  open  ${link}\n  stop  ratchet stop\n  logs  ${join(HOME, 'server.log')}`);
   }
-  console.error(`Ratchet did not start; see ${join(HOME, 'server.log')}`); process.exit(1);
+  if (!flag('--no-open')) openUrl(link);
 } else {
   const { startServer } = await import('../src/server.mjs');
   const service = flag('--service');
   mkdirSync(HOME, { recursive: true });
-  const positional = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--port');
+  const positional = (args[0] === 'web' ? args.slice(1) : args).filter((a, i, args) => !a.startsWith('--') && args[i - 1] !== '--port');
   writeFileSync(join(HOME, 'pid'), String(process.pid));
   let dir = positional[0] ? resolve(positional[0]) : process.cwd();
   if (service && !positional[0]) {

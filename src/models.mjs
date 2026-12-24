@@ -3,11 +3,12 @@ import { spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { endpointModels } from './endpoints.mjs';
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const CLAUDE = [
   ['opus', 'Opus (latest)'], ['sonnet', 'Sonnet (latest)'], ['haiku', 'Haiku (latest)'],
-  ['claude-fable-5-2', 'Claude Fable 5.2'], ['claude-opus-5-5', 'Claude Opus 5.5'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5'], ['claude-haiku-5-5', 'Claude Haiku 5.5'],
+  ['claude-fable-5-2', 'Claude Fable 5.2'], ['claude-opus-5-6', 'Claude Opus 5.6'], ['claude-sonnet-5-6', 'Claude Sonnet 5.6'], ['claude-haiku-5-5', 'Claude Haiku 5.5'],
 ];
 const cache = new Map(); // harness -> { t, models }
 const TTL = 10 * 60 * 1000;
@@ -30,9 +31,18 @@ export async function listModels(harness, accounts = [], { mock = false } = {}) 
   if (mock) return { codex: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh'] }], antigravity: [{ id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' }], opencode: [{ id: 'opencode/big-pickle', label: 'opencode/big-pickle' }] }[harness] ?? [];
   const hit = cache.get(harness);
   if (hit && Date.now() - hit.t < TTL) return hit.models;
+  const mine = accounts.filter((a) => a.harness === harness);
   const seen = new Map();
   const add = (id, label, efforts = []) => { if (id && /^[\w.:/#-]{1,128}$/.test(id) && !seen.has(id)) seen.set(id, { id, label: label || id, efforts }); };
-  const mine = accounts.filter((a) => a.harness === harness);
+  if (mine.some((a) => a.api)) {
+    // every key of a provider may see different models
+    const lists = await Promise.all(mine.map((a) => endpointModels(a).catch(() => [])));
+    for (const l of lists) for (const m of l) if (!seen.has(m.id)) seen.set(m.id, m);
+    for (const a of mine) if (a.model && !seen.has(a.model)) seen.set(a.model, { id: a.model, label: a.model, efforts: [] });
+    const all = [...seen.values()];
+    if (lists.some((l) => l.length)) cache.set(harness, { t: Date.now(), models: all });
+    return all;
+  }
   if (harness === 'codex') {
     for (const dir of new Set([join(homedir(), '.codex'), ...mine.map((a) => a.configDir).filter(Boolean)])) {
       try { for (const m of JSON.parse(readFileSync(join(dir, 'models_cache.json'), 'utf8')).models ?? []) add(m.slug, m.display_name, (m.supported_reasoning_levels ?? []).map((x) => x.effort).filter(Boolean)); } catch { /* no cache in this home */ }
@@ -48,3 +58,6 @@ export async function listModels(harness, accounts = [], { mock = false } = {}) 
   if (models.length) cache.set(harness, { t: Date.now(), models });
   return models;
 }
+
+/** Forget a harness's list, after its key or address changed. */
+export const forgetModels = (harness) => cache.delete(harness);

@@ -22,6 +22,7 @@ import { execFileSync } from 'node:child_process';
 import { extractJson } from './swarm.mjs';
 import { modeRules } from './modes.mjs';
 import { HOME } from './accounts.mjs';
+import { MODEL_ID } from './endpoints.mjs';
 
 export const ROLES = {
   director: { label: 'Director', summary: 'Orchestrator. Owns your goal, splits it into workstreams, answers you and signs off.' },
@@ -91,7 +92,7 @@ export function normalizeRoster(r = {}, accountIds = null) {
       // which harness families may play the role (empty = any); and the model to run on each
       harnesses: (g.harnesses === undefined ? d.harnesses : list(g.harnesses)).filter((h) => /^[\w-]{1,32}$/.test(h)).slice(0, 8),
       efforts: Object.fromEntries(Object.entries(g.efforts && typeof g.efforts === 'object' ? g.efforts : {}).filter(([h, e]) => /^[\w-]{1,32}$/.test(h) && EFFORTS.includes(e))),
-      models: Object.fromEntries(Object.entries(g.models && typeof g.models === 'object' ? g.models : {}).filter(([h, m]) => /^[\w-]{1,32}$/.test(h) && typeof m === 'string' && /^[a-zA-Z0-9][\w.:/#-]{0,127}$/.test(m))),
+      models: Object.fromEntries(Object.entries(g.models && typeof g.models === 'object' ? g.models : {}).filter(([h, m]) => /^[\w-]{1,32}$/.test(h) && typeof m === 'string' && MODEL_ID.test(m))),
       subagents: Math.max(0, Math.min(8, Math.floor(Number(g.subagents ?? d.subagents)) || 0)),
     };
   }

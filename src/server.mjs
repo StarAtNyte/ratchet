@@ -11,7 +11,8 @@ import { AccountPool, HOME, codexIdentity } from './accounts.mjs';
 import { Swarm } from './swarm.mjs';
 import { Org, ROLES } from './org.mjs';
 import { detect, sameDir } from './detect.mjs';
-import { listModels } from './models.mjs';
+import { listModels, forgetModels } from './models.mjs';
+import { PRESETS } from './endpoints.mjs';
 import { refreshAll } from './usage.mjs';
 import { alertFor, desktop } from './notify.mjs';
 import { Optimizer } from './optimizer.mjs';
@@ -19,6 +20,8 @@ import { ForgeSwarm } from './forge.mjs';
 import { HARNESSES, mergeEnv } from './harness.mjs';
 import { MODES } from './modes.mjs';
 const CLEAN = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]/g;
+/** Accounts whose sign-in can be checked without spending quota. */
+const freeCheck = (a) => !!a.api || ['claude', 'codex'].includes(a.harness);
 const LOGIN_CMD = { claude: ['claude', ['auth', 'login']], codex: ['codex', ['login', '--device-auth']], antigravity: ['agy', ['--print=Reply with OK']] };
 import { execCommand, COMMANDS } from './commands.mjs';
 
@@ -32,7 +35,8 @@ const VENDOR = {
   '/vendor/xterm.css': ['@xterm/xterm', 'css/xterm.css'],
   '/vendor/addon-fit.js': ['@xterm/addon-fit', 'lib/addon-fit.js'],
 };
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
+const LITE_SKIP = new Set(['agent.log', 'agent.live', 'org.msg', 'claims', 'term', 'agent.output', 'account']);
 const MAX_EVENTS = 30000;
 const RESTORE_LIMIT = 20; // earlier runs listed and reopened per workspace
 const readBody = async (req, max) => { let body = ''; for await (const c of req) { body += c; if (body.length > max) throw Object.assign(new Error('too large'), { status: 413 }); } try { return JSON.parse(body || '{}'); } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); } };
@@ -168,7 +172,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   const say = (text, cls = '') => emit({ kind: 'term', text, cls });
 
   // Check non-interactive provider status on startup; never send a test prompt automatically.
-  if (!mock) for (const a of pool.list().filter((x) => ['claude', 'codex'].includes(x.harness))) {
+  if (!mock) for (const a of pool.list().filter(freeCheck)) {
     void execCommand(`account probe ${a.id}`, { say: () => {}, swarm, pool, settings, optimizer, remember });
   }
 
@@ -247,7 +251,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       const agents = runs.flatMap((r) => [...r.agents.values()]);
       const accounts = pool.list().map((a) => ({ id: a.id, harness: a.harness, status: a.status, enabled: a.enabled !== false, authed: a.authed, load: a.load, done: a.done, failed: a.failed, tokens: a.usage?.tokens ?? 0, cost: a.usage?.cost ?? 0 }));
       return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
-        version: VERSION, uptimeSec: Math.round((Date.now() - STARTED) / 1000), workspace: settings.dir, mode: settings.mode,
+        version: VERSION, uptimeSec: Math.round((Date.now() - STARTED) / 1000), workspace: settings.dir, mode: settings.mode, mock: !!mock,
         runs: { total: runs.length, running: runs.filter((r) => r.status === 'running').length },
         agents: { total: agents.length },
         usage: runs.reduce((u, r) => ({ tokens: u.tokens + (r.usage?.tokens ?? 0), cost: u.cost + (r.usage?.cost ?? 0) }), { tokens: 0, cost: 0 }),
@@ -259,10 +263,14 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       if (!authed(req, url)) return void res.writeHead(401).end();
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       res.write(`data: ${JSON.stringify({ kind: 'hello', settings, commands: COMMANDS, harnesses: HARNESSES, modes: Object.entries(MODES).map(([id, m]) => ({ id, label: m.label, summary: m.summary })), seq: 0, t: Date.now() })}\n\n`);
-      for (const e of history) res.write(`data: ${JSON.stringify(e)}\n\n`);
+      // the past goes out in batches, and 'ready' marks where it ends; the terminal does not need agents' old logs
+      const lite = url.searchParams.get('lite') === '1';
+      const past = lite ? history.filter((e) => !LITE_SKIP.has(e.kind)) : history;
+      for (let i = 0; i < past.length; i += 500) res.write(`data: {"kind":"batch","events":${JSON.stringify(past.slice(i, i + 500))}}\n\n`);
       clients.add(res);
       pool.publishAll();
-      if (!mock) for (const a of pool.list().filter((x) => ['claude', 'codex'].includes(x.harness) && x.authed == null && !x.checking)) {
+      res.write('data: {"kind":"ready"}\n\n');
+      if (!mock) for (const a of pool.list().filter((x) => freeCheck(x) && x.authed == null && !x.checking)) {
         void execCommand(`account probe ${a.id}`, { say: () => {}, swarm, pool, settings, optimizer, remember });
       }
       const ka = setInterval(() => res.write(': ka\n\n'), 20000);
@@ -371,6 +379,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
           const binary = buf.subarray(0, 8000).includes(0);
           return json(res, 200, { path: at.rel, size: st.size, mtime: st.mtimeMs, truncated: st.size > buf.length, binary, text: binary ? '' : buf.toString('utf8') });
         }
+        if (op === '/api/harnesses/presets' && req.method === 'GET') return json(res, 200, { presets: Object.entries(PRESETS).map(([id, p]) => ({ id, ...p, envSet: !!(p.keyEnv && process.env[p.keyEnv]) })) });
         if (op === '/api/harnesses/detect' && req.method === 'GET') {
           const accounts = pool.list();
           const found = mock ? [] : detect();
@@ -391,6 +400,13 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
             if (['claude', 'codex'].includes(a.harness)) void execCommand(`account probe ${a.id}`, { say: () => {}, swarm, pool, settings, optimizer, remember });
           }
           return json(res, 200, { added });
+        }
+        if (op === '/api/harnesses/endpoint') {
+          // the key arrives here once and goes to the key file; no reply or event carries it
+          const a = pool.saveEndpoint({ name: j.name, api: j.api, baseUrl: j.baseUrl, keyEnv: j.keyEnv, key: j.key, model: j.model, label: j.label }, typeof j.id === 'string' && j.id ? j.id : null);
+          forgetModels(a.harness);
+          const r = await pool.probe(a);
+          return json(res, 200, { id: a.id, harness: a.harness, model: a.model, ok: r.ok, message: r.message, models: r.models });
         }
         if (op === '/api/org/roster') return json(res, 200, { roster: org.saveRoster(j.roster ?? {}) });
         if (op === '/api/org/start') {
@@ -502,7 +518,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
       if (clientId && terminalCommands.has(clientId)) return void res.writeHead(409).end('A command is already running');
       const controller = new AbortController();
       if (clientId) terminalCommands.set(clientId, controller);
-      say(`❯ ${line}`, 'echo');
+      say(`❯ ${line.replace(/(--key[= ])\S+/g, '$1[hidden]')}`, 'echo');
       try { await execCommand(line, { say, swarm, pool, settings, optimizer, applyCpuLimit, forge, remember, org, signal: controller.signal }); }
       catch (e) { say(`error: ${e.message}`, 'err'); }
       finally { if (clientId && terminalCommands.get(clientId) === controller) terminalCommands.delete(clientId); }
@@ -522,7 +538,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
     if (file.endsWith('.html')) res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
     const p = join(UI, file);
     if (!p.startsWith(UI) || !existsSync(p)) return void res.writeHead(404).end('not found');
-    res.writeHead(200, { 'content-type': `${MIME[extname(p)] ?? 'text/plain'}; charset=utf-8`, 'cache-control': 'no-store' });
+    res.writeHead(200, { 'content-type': `${MIME[extname(p)] ?? 'text/plain'}; charset=utf-8`, 'cache-control': extname(p) === '.woff2' ? 'max-age=604800' : 'no-store' });
     res.end(readFileSync(p));
   });
 
