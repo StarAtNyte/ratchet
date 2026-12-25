@@ -76,7 +76,7 @@ for c in claude codex agy; do
 done
 printf '\nStart using Ratchet:\n'
 printf '  ratchet --mock          Simulated agents, no quota (try it first)\n'
-printf '  ratchet                 Work in the terminal, in the current folder\n'
-printf '  ratchet web             The same in the browser\n'
+printf '  ratchet                 Open Ratchet in the browser, in the current folder\n'
+printf '  ratchet cli             The same chats in the terminal\n'
 printf '  ratchet models add      Connect a model through an API\n'
 printf '  ratchet --help          Options\n'

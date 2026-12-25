@@ -46,8 +46,8 @@ Update by re-running the same one-liner.
 
 ```bash
 ratchet --mock                  # simulated agents, burns no quota: try it first
-ratchet                         # work in the terminal, in the current folder
-ratchet web                     # the same chats in the browser (http://127.0.0.1:7777)
+ratchet                         # open Ratchet in the browser (http://127.0.0.1:7777), in the current folder
+ratchet cli                     # the same chats in the terminal (also: ratchet tui)
 ratchet run "make the parser twice as fast"   # one goal, no prompt; prints the result and exits
 ```
 
@@ -55,7 +55,7 @@ The terminal and the browser are two views of one Ratchet in the background, so 
 
 `ratchet run` takes `-m <mode>`, `--quick` or `--deep`, and `--budget <usd>` before the goal, reads the goal from stdin when none is given, and exits with 0 only when the chat finished. Ctrl+C stops the chat.
 
-Run it from anywhere. With no folder it uses the current directory (`ratchet <folder>`, `ratchet web <folder>` for another). Switch workspace at any time from the switcher in the middle of the top bar, with `/cd <folder>` in the chat, or with `dir <path>` in the Terminal. Recent workspaces are remembered in `~/.ratchet/state.json`. A **Mock** chip in the top bar shows when simulated agents are on.
+Run it from anywhere. With no folder it uses the current directory (`ratchet <folder>`, or `ratchet cli <folder>` in the terminal). Switch workspace at any time from the switcher in the middle of the top bar, with `/cd <folder>` in the chat, or with `dir <path>` in the Terminal. Recent workspaces are remembered in `~/.ratchet/state.json`. A **Mock** chip in the top bar shows when simulated agents are on.
 
 Flags: `--port <n>`, `--mock`, and for `web` also `--no-open` and `--foreground`. The page URL carries a random token and the server binds to localhost only.
 
@@ -63,7 +63,7 @@ On first start Ratchet finds the logins already on the machine; the page opens *
 
 ## Running in the background
 
-`ratchet` and `ratchet web` start one server detached from your terminal: closing the terminal or the browser tab does not stop it or its runs. Research runs keep going round after round, and the optimiser keeps mutating, until you stop them in the app (`stop run`, or `stop all`), run `ratchet stop`, or shut the computer down. `ratchet url` prints the link again; `ratchet web --foreground` keeps it attached for debugging.
+`ratchet` and `ratchet cli` start one server detached from your terminal: closing the terminal or the browser tab does not stop it or its runs. Research runs keep going round after round, and the optimiser keeps mutating, until you stop them in the app (`stop run`, or `stop all`), run `ratchet stop`, or shut the computer down. `ratchet url` prints the link again; `ratchet --foreground` keeps it attached for debugging.
 
 To have it start at every login and restart if it crashes:
 

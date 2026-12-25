@@ -16,8 +16,8 @@ if (flag('-v') || flag('--version')) {
   process.exit(0);
 }
 if (flag('-h') || flag('--help')) {
-  console.log(`ratchet [folder]                     work in the terminal: type a goal, talk to the lead
-ratchet web [folder]                 the same in the browser
+  console.log(`ratchet [folder]                     open Ratchet in the browser (the default)
+ratchet cli [folder]                 the same chats in this terminal: type a goal, talk to the lead (also: ratchet tui)
 ratchet run [options] "<goal>"       one goal without a prompt; prints the result, exit code 0 when it finished
         -m <mode>  --quick | --deep  --budget <usd>
 ratchet models [add|use|key|rm|<name>]   models through API endpoints (OpenAI- or Anthropic-compatible, hosted or local)
@@ -33,8 +33,8 @@ ratchet service install|uninstall|status|restart|logs
   folder        workspace the agents work in (default: the current folder)
   --port 7777   port of the local server
   --mock        simulated agents, burns no quota
-  --no-open     web: do not launch the browser
-  --foreground  web: stay attached to this terminal (logs here, Ctrl+C stops)`);
+  --no-open     do not launch the browser
+  --foreground  stay attached to this terminal (logs here, Ctrl+C stops)`);
   process.exit(0);
 }
 
@@ -42,7 +42,7 @@ const sh = (cmd, a, opts = {}) => execFileSync(cmd, a, { encoding: 'utf8', stdio
 const urlFile = join(HOME, 'url');
 
 if (args[0] === 'url') {
-  if (!existsSync(urlFile)) { console.error('Ratchet is not running (no url recorded). Start it with: ratchet  or  ratchet web'); process.exit(1); }
+  if (!existsSync(urlFile)) { console.error('Ratchet is not running (no url recorded). Start it with: ratchet  (browser)  or  ratchet cli  (terminal)'); process.exit(1); }
   console.log(readFileSync(urlFile, 'utf8').trim());
   process.exit(0);
 }
@@ -100,7 +100,7 @@ WantedBy=default.target
     process.exit(0);
   }
 } else if (!flag('--service') && !flag('--foreground')) {
-  // a client of the background server: the browser with  web , else this terminal
+  // a client of the background server: the browser by default,  cli  (or  tui ) for this terminal
   const die = (e) => { console.error(e.message); process.exit(1); };
   const isDir = (d) => existsSync(d) && statSync(d).isDirectory();
   const port = Number(val('--port', 7777));
@@ -111,11 +111,12 @@ WantedBy=default.target
     process.exitCode = await main({ verb: args[0], rest, dir: process.cwd(), port, mock: flag('--mock') }).catch(die);
     process.exit();
   }
-  const web = args[0] === 'web';
-  const want = (web ? args.slice(1) : args).filter((a, i, l) => !a.startsWith('-') && l[i - 1] !== '--port')[0];
+  const term = ['cli', 'tui', 'term'].includes(args[0]);
+  const web = !term;
+  const want = (term || args[0] === 'web' ? args.slice(1) : args).filter((a, i, l) => !a.startsWith('-') && l[i - 1] !== '--port')[0];
   const dir = want ? resolve(want) : process.cwd();
   if (!isDir(dir)) die(new Error(`not a folder: ${dir}${want && !want.includes('/') ? `   (to start work:  ratchet run "${args.join(' ')}")` : ''}`));
-  if (!web) { await main({ dir, explicitDir: !!want, port, mock: flag('--mock') }).catch(die); process.exit(); }
+  if (term) { await main({ dir, explicitDir: !!want, port, mock: flag('--mock') }).catch(die); process.exit(); }
   const { running, start } = await import('../src/client.mjs');
   let link = await running();
   if (link) console.log(`Ratchet is already running: ${link}${want ? '\nSwitch folders from inside the app, or run  ratchet stop  first.' : ''}`);
@@ -128,7 +129,7 @@ WantedBy=default.target
   const { startServer } = await import('../src/server.mjs');
   const service = flag('--service');
   mkdirSync(HOME, { recursive: true });
-  const positional = (args[0] === 'web' ? args.slice(1) : args).filter((a, i, args) => !a.startsWith('--') && args[i - 1] !== '--port');
+  const positional = (['web', 'cli', 'tui', 'term'].includes(args[0]) ? args.slice(1) : args).filter((a, i, args) => !a.startsWith('--') && args[i - 1] !== '--port');
   writeFileSync(join(HOME, 'pid'), String(process.pid));
   let dir = positional[0] ? resolve(positional[0]) : process.cwd();
   if (service && !positional[0]) {

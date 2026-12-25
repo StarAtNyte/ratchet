@@ -350,6 +350,6 @@ export async function main({ verb, rest, ...o }) {
   if (verb === 'models' && rest[0] === 'add') { await modelsAdd(s.cl, rest.slice(1)); return 0; }
   if (verb === 'models' && rest[0] === 'key') { if (!rest[1]) throw new Error('usage: ratchet models key <id>'); const r = await s.cl.call('POST', '/api/harnesses/endpoint', { id: rest[1], key: await secret('New API key: ') }); console.log(r.ok === false ? c.red(r.message) : c.green(`${r.id} updated${r.message ? `: ${r.message}` : ''}`)); return r.ok === false ? 1 : 0; }
   if (verb) return (await serverCommand(s.cl, [verb, ...rest].join(' '))) ? 0 : 1;
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('This is not an interactive terminal. Use  ratchet run "<goal>" , or  ratchet web');
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('This is not an interactive terminal. Use  ratchet run "<goal>" , or  ratchet  for the browser');
   return interactive(s);
 }
