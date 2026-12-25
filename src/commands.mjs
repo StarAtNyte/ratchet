@@ -43,7 +43,7 @@ const HELP = [
   ['stop [runId|all]', 'abort a run'],
   ['report [runId]', 'print a run report'],
   ['mode <yolo|auto>', 'yolo (default) = full permissions: codex --yolo, claude/agy --dangerously-skip-permissions; auto = sandboxed workspace-write'],
-  ['set slots|workers|timeout|rounds|budget|cost|cpus <n>', 'jobs per account / lines of attack / agent time limit (min) / research rounds (0 = until stopped) / agents per run / USD per run / CPU cores Ratchet may use'],
+  ['set slots|agents|workers|timeout|rounds|budget|cost|cpus <n>', 'jobs per account / agents at once on this machine (0 = one per 2 GB) / lines of attack / agent time limit (min) / research rounds (0 = until stopped) / agents per run / USD per run / CPU cores Ratchet may use'],
   ['clear', 'clear console and activity output in this browser'],
 ];
 
@@ -295,6 +295,7 @@ export async function execCommand(line, { say, swarm, pool, settings, optimizer,
         swarm.emit({ kind: 'settings', settings: { ...settings } });
         return say(r ? `Ratchet and its agents now use cores ${r.list} (${r.pinned} processes pinned)` : `cpu budget ${n} (pinning unavailable on this system)`, 'ok');
       }
+      if (k === 'agents') { if (!(n >= 0 && n <= 64)) return say('usage: set agents <n>  (agents running at once on this machine; 0 = one per 2 GB of memory)', 'err'); settings.maxAgents = n; swarm.emit({ kind: 'settings', settings: { ...settings } }); return say(n ? `at most ${n} agents run at once` : 'agents at once: one per 2 GB of memory', 'ok'); }
       if (k === 'budget') { if (!(n >= 0 && n <= 1000)) return say('usage: set budget <0-1000 agents per run>  (0 = no cap)', 'err'); settings.runAgentBudget = n; swarm.emit({ kind: 'settings', settings: { ...settings } }); return say(n ? `runs stop opening agents after ${n}` : 'no agent cap per run', 'ok'); }
       if (k === 'cost') { if (!(n >= 0 && n <= 10000)) return say('usage: set cost <USD per run>  (0 = no cap; only providers that report cost count)', 'err'); settings.runCostBudget = n; swarm.emit({ kind: 'settings', settings: { ...settings } }); return say(n ? `runs stop at $${n} of reported cost` : 'no cost cap per run', 'ok'); }
       if (k === 'timeout') { if (!(n >= 1 && n <= 600)) return say('usage: set timeout <1-600 minutes>', 'err'); settings.agentTimeoutMin = n; swarm.emit({ kind: 'settings', settings: { ...settings } }); return say(`agents stop after ${n} min`, 'ok'); }

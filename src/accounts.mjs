@@ -55,6 +55,7 @@ export class AccountPool {
       saved = [];
       const n = {};
       for (const c of detect()) {
+        if (c.signedIn !== true) continue; // a CLI that is installed but not signed in is not an account yet
         n[c.harness] = (n[c.harness] ?? 0) + 1;
         saved.push({ id: `${c.harness}-${n[c.harness]}`, harness: c.harness, configDir: c.configDir, ...(c.label ? { label: c.label } : {}), ...(c.bin ? { bin: c.bin } : {}) });
       }

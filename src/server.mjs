@@ -140,7 +140,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
 
   quietDefaults();
   const cpus = Number(process.env.RATCHET_CPUS) || Math.max(2, Math.floor(availableParallelism() / 4));
-  const settings = { cpus, dir, mode: process.env.RATCHET_MODE === 'auto' ? 'auto' : 'yolo', mock, slots: 4, workers: 12, agentTimeoutMin: 90, rounds: 0, runAgentBudget: 300, runCostBudget: 0, recent: loadRecent().filter((d) => existsSync(d)) };
+  const settings = { cpus, dir, mode: process.env.RATCHET_MODE === 'auto' ? 'auto' : 'yolo', mock, slots: 4, maxAgents: Number(process.env.RATCHET_MAX_AGENTS) || 0, workers: 12, agentTimeoutMin: 90, rounds: 0, runAgentBudget: 300, runCostBudget: 0, recent: loadRecent().filter((d) => existsSync(d)) };
   // remember(dir) puts a folder at the top of the recent list; remember(null, dir) takes one off it
   const remember = (d, forget = null) => {
     settings.recent = (d ? [d, ...settings.recent.filter((x) => x !== d)] : settings.recent.filter((x) => x !== forget)).slice(0, 12);

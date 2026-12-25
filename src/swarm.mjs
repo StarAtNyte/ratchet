@@ -1,6 +1,6 @@
 import { join, isAbsolute, resolve, dirname } from 'node:path';
 import { mkdirSync, writeFileSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, availableParallelism, totalmem, freemem } from 'node:os';
 import { runCli } from './harness.mjs';
 import { runMock } from './mock.mjs';
 import { listModels } from './models.mjs';
@@ -115,9 +115,31 @@ export class Swarm {
       // accounts close to their quota (90%+ of a window) are used last, so work moves off them before they hit the wall
       const near = (a) => (a.quota && a.quota.used >= 0.9 && a.quota.resetAt > Date.now() ? 1 : 0);
       const candidates = pool.sort((x, y) => near(x) - near(y) || x.load - y.load || x.done - y.done);
+      // the machine, not the accounts, is the limit: a few agents at a time, none while memory is short
+      const room = this.room(opts.priority);
+      if (candidates.length && !room.ok) {
+        if (!announced) { onWait(room.why); announced = true; }
+        await sleep(2000, signal);
+        continue;
+      }
       if (candidates.length) { const a = candidates[0]; a.load++; return a; }
       await sleep(400, signal);
     }
+  }
+
+  /**
+   * Whether this machine can take one more agent. At most maxAgents run at once (by default one per 2 GB of memory,
+   * at most one per core, at least 2), and none starts while less than 1 GB is free, unless nothing else is running.
+   * A priority agent (the lead answering you) may go one over the count.
+   */
+  room(priority = false) {
+    if (this.settings.mock && !this.settings.maxAgents) return { ok: true };
+    const running = this.pool.list().reduce((n, a) => n + (a.load || 0), 0);
+    const cap = Number(this.settings.maxAgents) || Math.max(2, Math.min(availableParallelism(), Math.floor(totalmem() / 2 ** 31)));
+    if (running >= cap + (priority ? 1 : 0)) return { ok: false, why: `${running} agents running, this machine's limit is ${cap}; starts when one finishes` };
+    const free = this.settings.mock ? Infinity : freemem();
+    if (running > 0 && free < 2 ** 30 && !priority) return { ok: false, why: `waiting for memory: ${(free / 2 ** 30).toFixed(1)} GB free, starts when an agent finishes` };
+    return { ok: true };
   }
 
   /** A harness different from `h` that has accounts, for cross-model checks; 'any' when none. */

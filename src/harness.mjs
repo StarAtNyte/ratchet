@@ -182,7 +182,8 @@ function runTagged({ harness, account, env, cwd, prompt, mode, onLog, signal, ad
   if (harness === 'codex') return runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model: account?.model, effort: account?.effort, addDirs });
   if (TEXT[harness]) return runText(harness, { env, cwd, prompt, mode, onLog, signal, bin: account?.bin, model: account?.model });
   const cmd = account?.bin || 'claude';
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', ...(account?.model ? ['--model', account.model] : []), ...(account?.effort ? ['--effort', account.effort] : []),
+  // agents start without the user's MCP servers: each would be another process per agent, for tools the work does not need
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', ...(account?.model ? ['--model', account.model] : []), ...(account?.effort ? ['--effort', account.effort] : []),
     ...addDirs.flatMap((d) => ['--add-dir', d]),
     ...(mode === 'yolo' ? ['--dangerously-skip-permissions'] : ['--permission-mode', 'acceptEdits', '--allowedTools', 'Read Write Edit Glob Grep WebSearch WebFetch Bash Task'])];
 
@@ -293,12 +294,29 @@ function runText(name, { env, cwd, prompt, mode, onLog, signal, bin, model }) {
   });
 }
 
+/**
+ * Every MCP server a Codex account would start (its config.toml and its plugins), switched off: a team of agents
+ * each starting ten tool servers is most of the machine. Read once per account home, then cached.
+ */
+const NO_MCP = new Map();
+export function codexNoMcp(env) {
+  const home = env.CODEX_HOME ?? join(homedir(), '.codex');
+  if (!NO_MCP.has(home)) {
+    let names = [];
+    try { names = [...readFileSync(join(home, 'config.toml'), 'utf8').matchAll(/^\[mcp_servers\.([\w-]+)\]\s*$/gm)].map((m) => m[1]); } catch { /* no config: nothing of the user's to switch off */ }
+    // plugins bring servers of their own (a browser, computer use); off as one
+    NO_MCP.set(home, [...new Set(names)].map((n) => `mcp_servers.${n}.enabled=false`).concat('features.plugins=false'));
+  }
+  return NO_MCP.get(home);
+}
+
 /** Codex via the official SDK (same engine Evidra uses). One thread per call. */
 async function runCodexSdk({ env, cwd, prompt, mode, onLog, signal, model, effort, addDirs = [] }) {
   let final = ''; let errText = ''; let failed = false; let usage = null;
   try {
     const { Codex } = await import('@openai/codex-sdk');
-    const codex = new Codex({ env: Object.fromEntries(Object.entries(mergeEnv(env)).filter(([, v]) => v != null)) });
+    const childEnv = Object.fromEntries(Object.entries(mergeEnv(env)).filter(([, v]) => v != null));
+    const codex = new Codex({ env: childEnv, configOverrides: codexNoMcp(childEnv) });
     const thread = codex.startThread({
       ...(model ? { model } : {}), ...(effort ? { modelReasoningEffort: effort } : {}), workingDirectory: cwd, ...(addDirs.length ? { additionalDirectories: addDirs } : {}), skipGitRepoCheck: true, approvalPolicy: 'never', networkAccessEnabled: true,
       sandboxMode: mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
