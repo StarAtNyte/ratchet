@@ -140,7 +140,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
 
   quietDefaults();
   const cpus = Number(process.env.RATCHET_CPUS) || Math.max(2, Math.floor(availableParallelism() / 4));
-  const settings = { cpus, dir, mode: process.env.RATCHET_MODE === 'auto' ? 'auto' : 'yolo', mock, slots: 4, maxAgents: Number(process.env.RATCHET_MAX_AGENTS) || 0, workers: 12, agentTimeoutMin: 90, rounds: 0, runAgentBudget: 300, runCostBudget: 0, recent: loadRecent().filter((d) => existsSync(d)) };
+  const settings = { cpus, autoResume: /^(1|true|on|yes)$/i.test(process.env.RATCHET_AUTO_RESUME ?? ''), dir, mode: process.env.RATCHET_MODE === 'auto' ? 'auto' : 'yolo', mock, slots: 4, maxAgents: Number(process.env.RATCHET_MAX_AGENTS) || 0, workers: 12, agentTimeoutMin: 90, rounds: 0, runAgentBudget: 300, runCostBudget: 0, recent: loadRecent().filter((d) => existsSync(d)) };
   // remember(dir) puts a folder at the top of the recent list; remember(null, dir) takes one off it
   const remember = (d, forget = null) => {
     settings.recent = (d ? [d, ...settings.recent.filter((x) => x !== d)] : settings.recent.filter((x) => x !== forget)).slice(0, 12);
@@ -155,14 +155,19 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
   const forge = new ForgeSwarm(swarm);
   const org = new Org(swarm);
   const restored = swarm.restore(RESTORE_LIMIT);
-  // chats that a crash or restart cut off in the last day carry on by themselves, at ticket level
-  if (settings.autoResume !== false) setTimeout(() => {
+  // chats that a crash or restart cut off in the last day: by default they wait for you with a question
+  // (Continue / Keep paused); with autoResume on (set autoresume on, or RATCHET_AUTO_RESUME=1) they carry on by themselves
+  setTimeout(() => {
     for (const r of swarm.runs.values()) {
       if (r.kind !== 'org' || r.status !== 'interrupted') continue;
       // counted from when it was cut off (its last event), not from when it started: long chats run for days
       const cut = (() => { try { return statSync(join(r.root, 'events.jsonl')).mtimeMs; } catch { return 0; } })();
       if (Date.now() - cut > 24 * 3600_000) continue;
-      try { if (org.resumable(r)) org.resume(r); } catch { /* left for you to resume */ }
+      try {
+        if (!org.resumable(r)) continue;
+        if (settings.autoResume) { org.resume(r); continue; }
+        org.offerResume(r);
+      } catch { /* left for you to resume */ }
     }
   }, 1500).unref?.();
   // quota of every account that can be read for free, every 5 minutes (Claude's comes with each of its calls)

@@ -153,7 +153,12 @@ export function pauseFor(text) {
   const u = (m[2] ?? 'min').toLowerCase();
   return n * (u.startsWith('s') ? 1000 : u.startsWith('h') ? 3600000 : 60000);
 }
-const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*$/i;
+const GIT_INIT = /\b(create|make|init(?:iali[sz]e)?|set\s*up|start)\b.{0,20}\bgit\b.{0,12}\b(repo|repository)\b|^\s*git\s+init\b/i;
+const GITHUB = /\b(github)\b.{0,30}\b(repo|repository|publish|push|put|upload)\b|\b(publish|push|put|upload)\b.{0,30}\b(to|on)\s+github\b/i;
+const COMMIT = /^\s*(?:please\s+)?commit(?:\s+(?:it|this|that|everything|all|the\s+changes|now|and\s+push(?:\s+it)?))*[\s.!]*$/i;
+const PUSH = /^\s*(?:please\s+)?push(?:\s+(?:it|this|that|everything|all|the\s+changes|now))*[\s.!]*$/i;
+const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*(\(re: .*\)\s*)?$/i;
+const KEEP = /^\s*(keep (it )?paused|not now|leave it|later|no)\b[\s.!]*(\(re: .*\)\s*)?$/i;
 
 /** The first sentence of an agent's words, without code or Markdown. */
 function firstSentence(x) {
@@ -508,6 +513,7 @@ export class Org {
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
     for (const c of run.org.chat) if (c.needs) c.answered = true; // anything you say answers the open questions
+    if (GITHUB.test(text) || GIT_INIT.test(text) || COMMIT.test(text) || PUSH.test(text)) { this.chat(run, 'user', text); this.gitDo(run, text); return { replied: true }; }
     if (STATUS.test(text)) { this.chat(run, 'user', text); this.chat(run, 'director', this.quickStatus(run)); return { replied: true }; }
     if (PAUSE.test(text)) {
       this.chat(run, 'user', text);
@@ -523,6 +529,7 @@ export class Org {
       // so a question is answered instead of restarting the work
       this.chat(run, 'user', text);
       if (GO_ON.test(text)) { clearTimeout(run.org.wake); return this.carryOn(run, text, 'continue'); }
+      if (KEEP.test(text)) { this.chat(run, 'director', 'Okay, it stays paused. Say "continue" whenever you want the team back on it.'); return { replied: true }; }
       if (run.org.triaging) return { queued: true };
       run.org.triaging = true;
       this.triage(run, text).then((action) => { run.org.triaging = false; if (action !== 'answer') this.carryOn(run, text, action); })
@@ -535,6 +542,45 @@ export class Org {
     this.emit({ kind: 'run.instruction', runId: run.id, text });
     this.reply(run, text).catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
     return { replied: true };
+  }
+
+  /** After a restart cut this chat off: ask before carrying on (once; a second restart does not ask twice). */
+  offerResume(run) {
+    if (!run.org) this.revive(run);
+    const O = run.org;
+    const open = [...O.tickets.values()].filter((t) => ['paused', 'working', 'rework', 'review', 'queued', 'waiting'].includes(t.status)).length;
+    this.pause(run);
+    this.ask(run, { question: `Ratchet restarted while the team was working on this${open ? ` (${open} task${open > 1 ? 's' : ''} unfinished)` : ''}. Continue where it stopped?`, options: ['Continue', 'Keep paused'] });
+    this.persist(run);
+  }
+
+  /**
+   * Git chores done directly, as you (no agent, nobody else named in the history): make the workspace a repository,
+   * commit what is there, push it, or publish it as a private GitHub repository.
+   */
+  gitDo(run, text) {
+    const dir = this.settings.dir; const say = (x) => this.chat(run, 'director', x);
+    const fresh = () => { this._repo = null; };
+    if (GIT_INIT.test(text) || GITHUB.test(text)) {
+      const r = wt.initRepo(dir); fresh();
+      if (!r.ok) return say(`I could not make it a git repository: ${r.error}`);
+      if (!r.existed) say(`It is a git repository now, with a first commit${r.sha ? ` (${r.sha}, ${r.files} files)` : ''} in your name.${r.ignored?.length ? ` Left out as too big for git: ${r.ignored.slice(0, 6).join(', ')}${r.ignored.length > 6 ? ` and ${r.ignored.length - 6} more` : ''} (in .gitignore).` : ''} From now on every accepted task is committed as you${this.settings.push !== false ? ' and pushed when there is a remote' : ''}.`);
+      else if (!GITHUB.test(text)) say('It is already a git repository. Accepted tasks are committed in your name as they land.');
+      if (GITHUB.test(text)) {
+        const g = wt.publishGithub(dir, basename(dir));
+        say(g.ok ? `Published as a private GitHub repository${g.url ? `: ${g.url}` : ''}. Accepted work is pushed there as it lands.` : `I could not publish it on GitHub: ${g.error}`);
+      }
+      return;
+    }
+    if (COMMIT.test(text)) {
+      if (!wt.isRepo(dir)) return say('This folder is not a git repository yet. Say "create a git repo" and I will make one.');
+      const c = wt.commitAll(dir, `${(run.title || run.org.goal || 'Work').split('\n')[0].slice(0, 72)}`);
+      say(c.ok ? `Committed ${c.sha} (${c.files} files) in your name.` : c.skipped ? 'Nothing to commit: everything is already in.' : `The commit failed: ${c.error}`);
+      if (!/push/i.test(text) || !c.ok) return;
+    }
+    if (!wt.isRepo(dir)) return say('This folder is not a git repository yet. Say "create a git repo" and I will make one.');
+    const p = wt.pushWork(dir);
+    say(p.ok ? `Pushed to ${p.to}.` : p.skipped === 'no remote' ? 'There is no remote to push to. Say "publish it on GitHub" for a private repository, or add one with  git remote add origin <url>.' : `The push failed: ${p.error}`);
   }
 
   /** Stop the team now and show it at once; if anything still hangs after 10 s, the chat is marked paused anyway. */
@@ -661,6 +707,15 @@ export class Org {
     if (!t) throw new Error('No such ticket.');
     if (!['accept', 'revise', 'reject'].includes(action)) throw new Error('Unknown action.');
     this.msg(run, { from: 'user', to: t.id, kind: 'decision', ticket: t.id, text: `${action}${note ? `: ${note}` : ''}` });
+    const busy = ['working', 'rework', 'queued', 'waiting'].includes(t.status);
+    if (action === 'accept' && busy && run.status === 'running') {
+      // unfinished: take whatever it hands in, without waiting for a review
+      t.userAccept = true;
+      this.setTicket(run, t, { override: 'you accept it when it finishes' });
+      this.chat(run, 'director', `${t.id} is still being worked on. I will accept it as soon as it finishes, without a review${t.tree ? ', and merge it' : ''}.`, { note: true });
+      return;
+    }
+    if (action === 'reject' && busy) for (const a of run.agents.values()) if (a.running && (a.id === t.id || a.id.startsWith(`${t.id}.`) || a.id.startsWith(`${t.id}~`))) this.swarm.cancel(run, a.id);
     if (action === 'accept') {
       const idle = t.status !== 'working' && t.status !== 'rework' && t.status !== 'review';
       this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' });
@@ -972,11 +1027,16 @@ export class Org {
     const repo = this.repo(); if (!repo) return;
     if (t.status !== 'accepted') return; // kept until the chat ends, in case you accept it after all
     let m;
-    try { m = await wt.merge(repo, tree); } catch (e) { m = { ok: false, conflict: e.message }; }
+    // accepted work becomes a commit of yours (no agent named in it), pushed when the branch has a remote
+    const commit = this.settings.commits !== false ? `${t.title}\n\n${clip(t.attempts?.at(-1)?.summary ?? '', 1200)}` : null;
+    try { m = await wt.merge(repo, tree, { commit, push: this.settings.push !== false }); } catch (e) { m = { ok: false, conflict: e.message }; }
     if (m.ok) {
       wt.close(repo, tree.path); t.tree = null;
       this.setTicket(run, t, { merged: m.files ?? [] });
-      if (m.files?.length) this.msg(run, { from: 'system', to: s.id, kind: 'note', ticket: t.id, text: `Merged ${t.id} into the workspace${m.threeWay ? ' (three-way)' : ''}: ${m.files.slice(0, 12).join(', ')}${m.files.length > 12 ? ` and ${m.files.length - 12} more` : ''}` });
+      if (m.files?.length) this.msg(run, { from: 'system', to: s.id, kind: 'note', ticket: t.id, text: `Merged ${t.id} into the workspace${m.threeWay ? ' (three-way)' : ''}${m.commit?.ok ? `, committed ${m.commit.sha}${m.push?.ok ? ` and pushed to ${m.push.to}` : ''}` : ''}: ${m.files.slice(0, 12).join(', ')}${m.files.length > 12 ? ` and ${m.files.length - 12} more` : ''}` });
+      if (m.commit?.ok) this.setTicket(run, t, { commit: m.commit.sha });
+      if (m.commit?.error) this.chat(run, 'director', `${t.title} was merged but not committed: ${m.commit.error}`, { note: true });
+      if (m.push && !m.push.ok && m.push.error && !run.org.pushWarned) { run.org.pushWarned = true; this.chat(run, 'director', `Committed, but the push failed: ${m.push.error}. Commits stay local until it works; \`set push off\` stops trying.`, { note: true }); }
     } else {
       this.setTicket(run, t, { merged: null, note: `accepted, but its changes conflict with the workspace; kept in ${tree.path}` });
       this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} was accepted but its changes conflict with what is in the workspace now, so they were not applied. The worktree is kept at ${tree.path}.\n${clip(m.conflict ?? '', 400)}` });
@@ -1025,7 +1085,7 @@ export class Org {
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
         avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'}\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nThe user watches your log and is not an expert in your tools. Before each step, say in one plain sentence what you are doing and why; after a result, one plain sentence on what it showed. Keep a short plan of 3 to 6 steps and post it at the start and again whenever a step finishes, exactly in this form:\nPlan:\n- [x] a finished step\n- [ ] the next step\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"results":[{"what":"the variant you measured, in a few words","metric":"what was measured, on what data","value":0,"baseline":0,"where":"local|colab|kaggle|other"}],"status":"done|blocked","blocker":""}\n\`\`\`\nList in "results" every number you measured that bears on the goal (leave it empty if you measured nothing).`,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit or push: Ratchet commits accepted work in the user's name. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'} Never commit, push or add yourself as an author: Ratchet commits accepted work in the user's name, with no co-author lines.\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nThe user watches your log and is not an expert in your tools. Before each step, say in one plain sentence what you are doing and why; after a result, one plain sentence on what it showed. Keep a short plan of 3 to 6 steps and post it at the start and again whenever a step finishes, exactly in this form:\nPlan:\n- [x] a finished step\n- [ ] the next step\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"results":[{"what":"the variant you measured, in a few words","metric":"what was measured, on what data","value":0,"baseline":0,"where":"local|colab|kaggle|other"}],"status":"done|blocked","blocker":""}\n\`\`\`\nList in "results" every number you measured that bears on the goal (leave it empty if you measured nothing).`,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};
@@ -1048,6 +1108,7 @@ export class Org {
       if (!work.ok) { this.setTicket(run, t, { status: 'failed', note: work.error }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Failed: ${work.error}` }); return; }
       if (j?.status === 'blocked') { this.setTicket(run, t, { status: 'blocked', note: clip(j.blocker, 600) }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Blocked: ${j.blocker ?? ''}` }); return; }
       this.msg(run, { from: wid, to: 'review', kind: 'submission', ticket: t.id, text: attempt.summary });
+      if (t.userAccept) { t.userAccept = false; this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' }); this.chat(run, 'director', `${t.id} finished and is accepted, as you asked.`, { note: true }); return; }
 
       this.setTicket(run, t, { status: 'review' });
       const userNote = t.userNote; t.userNote = null;

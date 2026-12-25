@@ -12,7 +12,7 @@
  * paths go straight to the workspace (outputs and caches); everything else is isolated.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync, lstatSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync, lstatSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -89,6 +89,88 @@ function scanHeavy(repo) {
   return out;
 }
 
+// ---------- the user's own history: commits made as them, never as an agent ----------
+/** git as the user: their name and email from their config, no identity of Ratchet's or an agent's. */
+const ugit = (cwd, args, { input, timeout = 120000 } = {}) => {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^GIT_(AUTHOR|COMMITTER)_|^GIT_DIR$|^GIT_WORK_TREE$|^GIT_INDEX_FILE$/.test(k)) delete env[k];
+  return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotepath=off', '-C', cwd, ...args], { encoding: 'utf8', input, env, timeout, maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] });
+};
+/** A commit message with no co-author, sign-off or "generated with" lines: you are the only contributor. */
+export function tidyMessage(m) {
+  return String(m ?? '').split('\n')
+    .filter((l) => !/^\s*(co-authored-by|signed-off-by|generated[- ]with|assisted[- ]by)\b/i.test(l) && !/🤖|generated (with|by) .*\b(claude|codex|gemini|antigravity|opencode|ai)\b/i.test(l))
+    .join('\n').replace(/\n{3,}/g, '\n\n').trim() || 'Update';
+}
+const gitErr = (e) => String(e?.stderr || e?.message || e).split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 300);
+
+/** Commit these paths (only these: anything else you have changed stays as it is), as you. */
+export function commitWork(repo, files, message) {
+  if (!repo || repo.shadow) return { ok: false, skipped: 'not a git repository' };
+  if (!files?.length) return { ok: false, skipped: 'nothing changed' };
+  try {
+    ugit(repo.dir, ['add', '-A', '--', ...files]);
+    if (!ugit(repo.dir, ['diff', '--cached', '--name-only', '--', ...files]).trim()) return { ok: false, skipped: 'nothing changed' };
+    ugit(repo.dir, ['commit', '-q', '-m', tidyMessage(message), '--', ...files]);
+    return { ok: true, sha: ugit(repo.dir, ['rev-parse', '--short', 'HEAD']).trim() };
+  } catch (e) { return { ok: false, error: gitErr(e) }; }
+}
+
+/** Commit everything in the workspace (what .gitignore leaves out stays out), as you. */
+export function commitAll(dir, message) {
+  try {
+    ugit(dir, ['add', '-A']);
+    if (!ugit(dir, ['diff', '--cached', '--name-only']).trim()) return { ok: false, skipped: 'nothing to commit' };
+    ugit(dir, ['commit', '-q', '-m', tidyMessage(message)]);
+    return { ok: true, sha: ugit(dir, ['rev-parse', '--short', 'HEAD']).trim(), files: ugit(dir, ['show', '--name-only', '--format=', 'HEAD']).trim().split('\n').filter(Boolean).length };
+  } catch (e) { return { ok: false, error: gitErr(e) }; }
+}
+
+/** Push the current branch: to its upstream, or to origin (setting the upstream) when it has none yet. */
+export function pushWork(dir) {
+  try {
+    let up = ''; try { up = ugit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).trim(); } catch { /* no upstream yet */ }
+    if (!up) {
+      const remotes = ugit(dir, ['remote']).trim().split('\n').filter(Boolean);
+      if (!remotes.length) return { ok: false, skipped: 'no remote' };
+      const r = remotes.includes('origin') ? 'origin' : remotes[0];
+      ugit(dir, ['push', '-q', '-u', r, 'HEAD'], { timeout: 180000 });
+      return { ok: true, to: r };
+    }
+    ugit(dir, ['push', '-q'], { timeout: 180000 });
+    return { ok: true, to: up };
+  } catch (e) { return { ok: false, error: gitErr(e) }; }
+}
+
+/**
+ * Make the workspace a git repository with a first commit, as you. Big data, virtualenvs and dependency folders go
+ * in .gitignore first, so the history holds the work, not gigabytes of data.
+ */
+export function initRepo(dir) {
+  dir = realpathSync(dir);
+  if (isRepo(dir)) return { ok: true, existed: true };
+  try {
+    try { ugit(dir, ['rev-parse', '--show-toplevel']); } catch { ugit(dir, ['init', '-q', '-b', 'main']); }
+    const always = ['.ratchet/', '.venv/', 'venv/', 'node_modules/', '__pycache__/', '*.pyc', '.ipynb_checkpoints/', '.DS_Store', '.env'];
+    const big = scanHeavy({ dir, env: {} });
+    const gi = join(dir, '.gitignore');
+    const had = existsSync(gi) ? readFileSync(gi, 'utf8') : '';
+    const add = [...always, ...big.map((p) => `/${p}`)].filter((p) => !had.split('\n').includes(p));
+    if (add.length) writeFileSync(gi, `${had}${had && !had.endsWith('\n') ? '\n' : ''}${had ? '\n' : ''}# kept out of git by Ratchet: data, environments, caches\n${add.join('\n')}\n`);
+    const c = commitAll(dir, 'Initial commit');
+    return { ok: c.ok || c.skipped === 'nothing to commit', sha: c.sha, files: c.files ?? 0, ignored: big, error: c.error };
+  } catch (e) { return { ok: false, error: gitErr(e) }; }
+}
+
+/** A private GitHub repository for the workspace, through gh, pushed; null when gh is missing or not signed in. */
+export function publishGithub(dir, name) {
+  try { execFileSync('gh', ['auth', 'status'], { stdio: 'ignore', timeout: 20000 }); } catch { return { ok: false, error: 'the GitHub CLI (gh) is not installed or not signed in: run  gh auth login' }; }
+  try {
+    const out = execFileSync('gh', ['repo', 'create', name, '--private', '--source', dir, '--remote', 'origin', '--push'], { encoding: 'utf8', timeout: 300000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return { ok: true, url: (/https:\/\/github\.com\/\S+/.exec(out) ?? [''])[0] };
+  } catch (e) { return { ok: false, error: gitErr(e) }; }
+}
+
 /** Leave paths out of `git add` through an ignore list (naming them in a pathspec fails when one is already ignored). */
 function excludes(paths) {
   const f = join(tmpdir(), `ratchet-ex-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -154,8 +236,16 @@ const queue = new Map();
  * if the workspace moved on underneath (another ticket touched the same file), a three-way merge in a scratch
  * copy, and only a clean result is applied. Returns { ok, files, conflict, threeWay }.
  */
-export function merge(repo, tree) {
+export function merge(repo, tree, opts = {}) {
   const run = async () => {
+    const r = await apply();
+    if (r.ok && opts.commit && !repo.shadow && r.files?.length) {
+      r.commit = commitWork(repo, r.files, opts.commit);
+      if (r.commit.ok && opts.push) r.push = pushWork(repo.dir);
+    }
+    return r;
+  };
+  const apply = async () => {
     const patch = changes(tree);
     if (!patch.trim()) return { ok: true, files: [] };
     const files = changedFiles(tree);

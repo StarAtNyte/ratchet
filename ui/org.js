@@ -1132,7 +1132,16 @@ function nowOf(a) {
   const waiting = waitFrom && Date.now() - waitFrom > 3 * 60000 ? Date.now() - waitFrom : 0;
   const said = a.logs.filter((l) => l.k === 'text').map((l) => firstSentence(l.x, 160)).filter(Boolean).at(-1);
   const step = tl.length ? readable(tl.at(-1).x).text : '';
-  return { waiting, text: said || step || (a.account ? 'Starting…' : 'Waiting for a free account') };
+  if (!a.account) {
+    // not started yet: say why, from the line the scheduler wrote
+    const why = a.logs.filter((l) => l.k === 'sys').map((l) => String(l.x)).at(-1) ?? '';
+    const t = /memory/i.test(why) ? 'Queued: waiting for free memory'
+      : /agents? (at once|running)|machine/i.test(why) ? `Queued: ${why.replace(/^waiting:?\s*/i, '')}`
+      : /limited|until/i.test(why) ? `Queued: every account is rate-limited${/until (.+)$/.exec(why) ? ` until ${/until (.+)$/.exec(why)[1]}` : ''}`
+      : 'Queued: waiting for a free account';
+    return { waiting, text: t };
+  }
+  return { waiting, text: said || step || 'Starting…' };
 }
 function renderNow(r) {
   const box = $('#now');
@@ -1142,6 +1151,9 @@ function renderNow(r) {
   if (!r) return;
   box.className = `x-now${S.nowOpen ? ' open' : ''}`;
   box.innerHTML = '';
+  // a question only you can answer sits right above the message box, not lost in the chat
+  const ask = openNeeds(r);
+  if (ask.length) { const set = new Set(ask.map((c) => c.id)); const pin = h('div', 'x-pinask'); for (const c of ask.slice(-2)) pin.append(chatEl(r, c, set)); box.append(pin); }
   if (live.length) {
     const named = (a) => { const d = doing(r, a); return { who: d.who, what: d.what, model: HSHORT[a.harness] ?? a.harness ?? '' }; };
     const parts = live.slice(0, 3).map((a) => { const n = named(a); const w = nowOf(a); return `${esc(shortTitle(n.what))} <em class="${w.waiting ? 'warn' : ''}">${esc(n.model)} · ${w.waiting ? `waiting ${dur(w.waiting)}` : dur(Date.now() - a.t)}</em>`; });
@@ -1190,7 +1202,9 @@ function readable(raw) {
   // a shell line: drop the plumbing (cd, exports, variables, echo) and look at what it really runs
   const parts = x.replace(/<<'?(\w+)'?[\s\S]*?\n\1\b/g, '').split(/\s*(?:&&|\|\||;|\n)\s*/).map((p) => p.trim()).filter(Boolean)
     .filter((p) => !/^(cd|export|set|echo|printf|mkdir|true|:|T=|R=|P=|WT=|S=|\w+=\S*$)/.test(p));
-  const main = parts.find((p) => !/^sleep\b/.test(p)) ?? parts[0] ?? x;
+  // (time X), time X, timeout 60 X, nice X, env A=1 X: the command is X
+  const bare = (p) => { let q = p.replace(/^[({\s]+|[)}\s]+$/g, ''); for (let i = 0; i < 4; i++) q = q.replace(/^(?:time|nice(?:\s+-n\s*-?\d+)?|timeout\s+\S+|env(?:\s+\w+=\S+)+|stdbuf\s+\S+|\w+=\S+)\s+/, ''); return q; };
+  const main = bare(parts.find((p) => !/^\(?\s*sleep\b/.test(p)) ?? parts[0] ?? x);
   const sleeps = parts.filter((p) => /^sleep\b/.test(p));
   const file = (s) => (/([\w./-]+\.(?:py|ipynb|md|json|txt|log|sh|js|mjs|ts|csv|yaml|yml|toml|npz|npy|cfg))/.exec(s)?.[1] ?? '').split('/').slice(-2).join('/');
   if (/\bcolab\b/i.test(x)) { const sub = /\bcolab\s+(\w+)/.exec(x)?.[1] ?? ''; return { kind: sleeps.length ? 'wait' : 'remote', text: sleeps.length ? 'Waited for the Colab job and checked on it' : sub === 'new' ? 'Asked Colab for a GPU' : sub === 'upload' ? 'Uploaded files to Colab' : sub === 'exec' ? 'Ran code on Colab' : sub === 'stop' ? 'Stopped its Colab session' : 'Checked Colab', where: 'Colab' }; }
@@ -1198,7 +1212,7 @@ function readable(raw) {
   if (sleeps.length && (!main || main === sleeps[0] || /^(cat|tail|head|grep|ls|ps|nvidia-smi|test|\[)/.test(main))) return { kind: 'wait', text: `Waited and checked${file(main) ? ` ${file(main)}` : ' on a running job'}` };
   if (/^(pytest|python3? -m pytest|npm (run )?test|node --test|cargo test|go test)/.test(main) || /\bpytest\b/.test(main)) return { kind: 'test', text: 'Ran the tests' };
   if (/^(\S*python3?|\S*\.venv\/bin\/python|uv run|node|bash|sh|nice|timeout|time)\b/.test(main) && !/ - <</.test(raw) && !/-c ["']/.test(main)) {
-    const f = file(main); return { kind: 'run', text: f ? `Ran ${f}` : `Ran ${main.split(/\s+/).slice(0, 3).join(' ')}` };
+    const f = file(main); return { kind: 'run', text: f ? `Ran ${f}` : `Ran ${main.split(/\s+/).filter((w) => !/^[<>|&]|^\d?>/.test(w)).slice(0, 3).join(' ')}` };
   }
   if (/python3? - <<|python3? -c|sed -i|apply_patch|\bpatch\b|tee |> ?[\w./-]+\.\w+/.test(raw)) { const f = file(raw); return { kind: 'edit', text: f ? `Edited ${f}` : 'Edited files', obj: f }; }
   if (/^(cat|sed -n|head|tail|less|wc|ls|find|tree|rg|grep|jq|file|stat|du)\b/.test(main)) { const f = file(main); return { kind: 'read', text: f ? `Looked at ${f}` : 'Looked around the files', obj: f }; }
@@ -1753,9 +1767,25 @@ function panelInspect(p) {
   if (r.status === 'running' || ['rejected', 'blocked', 'failed'].includes(t.status)) {
     const act = h('div', 'actions');
     const note = h('input'); note.placeholder = 'Note for the author or reviewer'; note.id = 'ticketNote';
-    const mk = (label, cls, action) => { const b = h('button', `btn ${cls}`, label); b.type = 'button'; b.onclick = () => call('POST', '/api/org/ticket', { runId: r.id, ticket: t.id, action, note: note.value.trim() }).then(() => toast(`${t.id}: ${action} sent`, false)).catch((e) => toast(e.message)); return b; };
-    act.append(note, mk('Accept', 'ok', 'accept'), mk('Rework', '', 'revise'), mk('Reject', 'bad', 'reject'));
-    p.append(h('h4', '', 'Your call'), act);
+    const mk = (label, cls, action) => { const b = h('button', `btn ${cls}`, label); b.type = 'button'; b.onclick = () => call('POST', '/api/org/ticket', { runId: r.id, ticket: t.id, action, note: note.value.trim() }).then(() => toast({ accept: `${t.id}: accepted`, revise: `${t.id}: sent back with your note`, reject: `${t.id}: stopped and dropped` }[action] ?? `${t.id}: done`, false)).catch((e) => toast(e.message)); return b; };
+    const busy = r.status === 'running' && ['working', 'rework', 'queued', 'waiting', 'review'].includes(t.status);
+    // the reviewer decides; this is only for when you want to overrule it, so it stays folded away
+    const fold = h('details', 'x-override'); fold.open = !!S.overrideOpen;
+    fold.ontoggle = () => { S.overrideOpen = fold.open; };
+    fold.append(h('summary', '', `Override${t.override ? ` · ${esc(t.override)}` : ''} <span class="x-mute">optional: the reviewer decides by itself</span>`));
+    const p0 = p; p = fold; p0.append(fold);
+    if (busy) {
+      // unfinished: the three choices say what they do now
+      const a1 = mk('Accept when done', 'ok', 'accept'); a1.title = 'Take what it hands in, skipping the review';
+      const a2 = mk('Add note', '', 'revise'); a2.title = 'The reviewer reads your note with the submission';
+      const a3 = mk('Stop task', 'bad', 'reject'); a3.title = 'Stop its agent now and drop the task';
+      note.placeholder = 'A note for the reviewer (optional)';
+      act.append(note, a1, a2, a3);
+      p.append(act);
+    } else {
+      act.append(note, mk('Accept', 'ok', 'accept'), mk('Rework', '', 'revise'), mk('Reject', 'bad', 'reject'));
+      p.append(act);
+    }
   }
 }
 

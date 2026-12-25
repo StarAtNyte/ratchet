@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -422,4 +422,84 @@ test('everyday messages act at once: status is answered from what is known, paus
   org.say(run.id, 'stop');
   await until(() => run.status !== 'running', 15000);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test('after a restart a cut-off chat asks before carrying on; Continue picks it up, Keep paused leaves it', async () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)), 90000);
+  run.abort.abort();
+  await until(() => run.status !== 'running');
+  run.status = 'interrupted';
+  delete run.org;
+  assert.ok(org.resumable(run));
+  org.offerResume(run);
+  org.offerResume(run); // a second restart does not ask twice
+  const asks = run.org.chat.filter((c) => c.needs && /Ratchet restarted/.test(c.needs.question));
+  assert.equal(asks.length, 1);
+  assert.deepEqual(asks[0].needs.options, ['Continue', 'Keep paused']);
+  assert.equal(run.status, 'interrupted', 'nothing runs until you say so');
+  org.say(run.id, `Keep paused (re: ${asks[0].needs.question})`);
+  assert.equal(run.status, 'interrupted');
+  assert.match(run.org.chat.at(-1).text, /stays paused/);
+  assert.deepEqual(org.say(run.id, `Continue (re: ${asks[0].needs.question})`), { resumed: true });
+  assert.equal(run.status, 'running');
+  org.swarm.stop(run.id);
+  await until(() => run.status !== 'running', 20000);
+});
+
+test('git as the user: a repo is made with big data left out, accepted work is committed in your name with no co-authors, and pushed', async () => {
+  const wt = await import('../src/worktree.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ratchet-git-'));
+  const remote = mkdtempSync(join(tmpdir(), 'ratchet-remote-'));
+  execFileSync('git', ['init', '-q', '--bare', remote]);
+  writeFileSync(join(dir, 'a.py'), 'print(1)\n');
+  mkdirSync(join(dir, 'data'));
+  writeFileSync(join(dir, 'data', 'big.bin'), Buffer.alloc(6 * 1024 * 1024));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: join(dir, '..', `gc-${Date.now()}`) };
+  writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\n\tname = Test Person\n\temail = test@example.com\n');
+  const old = process.env.GIT_CONFIG_GLOBAL; process.env.GIT_CONFIG_GLOBAL = env.GIT_CONFIG_GLOBAL;
+  try {
+    const r = wt.initRepo(dir);
+    assert.ok(r.ok, r.error);
+    assert.ok(wt.isRepo(dir));
+    const tracked = execFileSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf8' });
+    assert.match(tracked, /a\.py/); assert.doesNotMatch(tracked, /big\.bin/, 'big data stays out of git');
+    assert.match(readFileSync(join(dir, '.gitignore'), 'utf8'), /data\/big\.bin|\/data/);
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', remote]);
+    writeFileSync(join(dir, 'a.py'), 'print(2)\n');
+    const c = wt.commitWork({ dir: realpathSync(dir), env: {}, shadow: false }, ['a.py'], 'Make it print 2\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n🤖 Generated with Claude Code');
+    assert.ok(c.ok, c.error);
+    const log = execFileSync('git', ['-C', dir, 'log', '-1', '--format=%an <%ae>%n%B'], { encoding: 'utf8' });
+    assert.match(log, /^Test Person <test@example\.com>/);
+    assert.doesNotMatch(log, /Co-Authored|Generated with|Claude/i);
+    const p = wt.pushWork(dir);
+    assert.ok(p.ok, p.error);
+    assert.match(execFileSync('git', ['-C', remote, 'log', '--oneline', 'main'], { encoding: 'utf8' }), /Make it print 2/);
+  } finally {
+    if (old === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = old;
+    rmSync(dir, { recursive: true, force: true }); rmSync(remote, { recursive: true, force: true });
+  }
+});
+
+test('your call on an unfinished task: accept takes it as soon as it is handed in, stop ends its agent now', async () => {
+  const { org } = setup();
+  process.env.RATCHET_MOCK_SLOW = '3';
+  try {
+    const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+    await until(() => [...run.org.tickets.values()].filter((t) => t.status === 'working').length >= 1, 90000);
+    const [a, b] = [...run.org.tickets.values()].filter((t) => t.status === 'working');
+    org.override(run.id, a.id, 'accept');
+    assert.notEqual(a.status, 'accepted', 'not accepted before it is handed in');
+    await until(() => a.status === 'accepted' || run.status !== 'running', 90000);
+    assert.equal(a.status, 'accepted');
+    assert.ok(!a.attempts.at(-1).review, 'no review was waited for');
+    if (b && b.status === 'working') {
+      org.override(run.id, b.id, 'reject');
+      await until(() => ![...run.agents.values()].some((x) => x.running && x.id.startsWith(`${b.id}.`)), 15000);
+      assert.equal(b.status, 'rejected');
+    }
+    org.swarm.stop(run.id);
+    await until(() => run.status !== 'running', 20000);
+  } finally { delete process.env.RATCHET_MOCK_SLOW; }
 });

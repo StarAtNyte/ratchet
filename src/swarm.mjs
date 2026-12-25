@@ -225,6 +225,7 @@ export class Swarm {
       // watchdog: an agent that shows no activity for stallMin minutes is stopped and its work handed on
       const stall = new AbortController();
       rec.kick = () => { rec.kicked = true; stall.abort(); }; // "hand over" from the page: same path as a stall
+      rec.cancel = () => { rec.cancelled = true; stall.abort(); }; // stop this one agent for good, no hand-over
       let lastAct = Date.now();
       const trail = [];
       // a command that is still running (a long test, a training job, a sleep waiting on a remote one) is not a stall
@@ -240,7 +241,7 @@ export class Swarm {
         });
       } catch (e) { res = { ok: false, limited: false, text: '', error: e?.message ?? String(e) }; } // a runner that throws is a failed attempt, never a crash
       finally { if (watch) clearInterval(watch); }
-      rec.kick = null;
+      rec.kick = null; rec.cancel = null;
       if (!res.ok && stall.signal.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, stalled: true, error: rec.kicked ? (rec.kickReason ?? 'handed over by you') : `stalled: no activity for ${stallMin} min` };
       else if (!res.ok && timer.aborted && !run.abort.signal.aborted) res = { ...res, limited: false, error: `timed out after ${limitMs / 60000} min` };
       rec.kicked = false; rec.kickReason = null; rec.waitFrom = null;
@@ -254,6 +255,7 @@ export class Swarm {
       this.release(acct, res.ok);
       if (res.ok) return this.finish(run, rec, res);
       if (run.abort.signal.aborted) return this.finish(run, rec, { ...res, error: 'stopped' });
+      if (rec.cancelled) { rec.cancelled = false; return this.finish(run, rec, { ...res, ok: false, error: 'stopped by you' }); }
 
       acct.failed++;
       const err = String(res.error ?? '');
@@ -296,6 +298,12 @@ export class Swarm {
   }
 
   /** Stop an agent's current attempt and give its work, with what it did so far, to another account. */
+  /** Stop one agent for good (no hand-over to another account). */
+  cancel(run, agentId) {
+    const rec = run?.agents.get(agentId) ?? run?.agents.get(`${agentId}~`);
+    rec?.cancel?.();
+  }
+
   kick(runId, agentId, reason = null) {
     const run = this.runs.get(runId);
     const rec = run?.agents.get(agentId) ?? run?.agents.get(`${agentId}~`);
