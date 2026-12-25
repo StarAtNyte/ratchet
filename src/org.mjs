@@ -157,6 +157,17 @@ const GIT_INIT = /\b(create|make|init(?:iali[sz]e)?|set\s*up|start)\b.{0,20}\bgi
 const GITHUB = /\b(github)\b.{0,30}\b(repo|repository|publish|push|put|upload)\b|\b(publish|push|put|upload)\b.{0,30}\b(to|on)\s+github\b/i;
 const COMMIT = /^\s*(?:please\s+)?commit(?:\s+(?:it|this|that|everything|all|the\s+changes|now|and\s+push(?:\s+it)?))*[\s.!]*$/i;
 const PUSH = /^\s*(?:please\s+)?push(?:\s+(?:it|this|that|everything|all|the\s+changes|now))*[\s.!]*$/i;
+// more everyday things people say, each answered or done at once
+const END = /^\s*(?:please\s+)?(cancel|abort|kill|stop|end|forget|drop|scrap)\s+(?:it|this|that|everything|all|the\s+(?:job|work|task|run|chat))(?:\s+(?:now|please|for good|completely))*[\s.!]*$|^\s*(?:never\s?mind|forget\s+it|stop\s+everything)[\s.!]*$/i;
+const THANKS = /^\s*(?:ok(?:ay)?|k|thanks?|thank\s+you|thx|ty|great|nice|cool|good|perfect|awesome|got\s+it|sounds\s+good|alright|sure|👍|🙏|❤️)(?:[\s,!.]+(?:thanks?|thank\s+you|great|nice|man|mate|bro|a\s+lot|so\s+much|job|work))*[\s.!]*$/iu;
+const ETA = /^\s*(?:what'?s\s+the\s+)?(?:eta|how\s+(?:long|much\s+longer|much\s+time)(?:\s+(?:will\s+it|does\s+it|is\s+it|take|left|more|to\s+go|remaining|still))*|when\s+(?:will\s+(?:it|you|this)\s+be\s+)?(?:done|finished|ready))[\s?.!]*$/i;
+const LEFT = /^\s*(?:what'?s|what\s+is|whats)\s+(?:left|remaining|done|finished|pending|next)(?:\s+(?:so\s+far|now|to\s+do))?[\s?.!]*$|^\s*(?:what\s+have\s+(?:you|they|we)\s+done|what\s+got\s+done)[\s?.!]*$/i;
+const STUCK = /^\s*(?:what'?s|what\s+is|whats|is\s+anything|anything|is\s+it|are\s+(?:they|you|we))\s+(?:blocked|stuck|failing|broken|wrong)(?:\s+(?:now|right\s+now))?[\s?.!]*$|^\s*any\s+(?:problems|issues|blockers|errors)[\s?.!]*$/i;
+const COST = /^\s*(?:how\s+much\s+(?:has\s+it\s+cost|did\s+it\s+cost|have\s+we\s+spent|is\s+it\s+costing|money|spent)|what'?s\s+the\s+(?:cost|spend|bill)|(?:cost|spend|tokens)\s*\??)[\s?.!]*$/i;
+const APPROVE = /^\s*(?:yes|yep|yeah|ok(?:ay)?|go(?:\s+ahead)?|do\s+it|approved?|lgtm|looks\s+good|ship\s+it|start)(?:[\s,!.]+(?:go\s+ahead|do\s+it|please|thanks))*[\s.!]*$/i;
+const FEWER = /^\s*(?:use\s+)?(?:fewer|less)\s+agents|too\s+much\s+(?:cpu|memory|ram|load)|(?:my\s+)?(?:laptop|machine|computer|pc)\s+is\s+(?:slow|hot|lagging|dying|struggling)|slow\s+down|go\s+easy|lighter\s+load/i;
+const MORE = /^\s*(?:use\s+)?more\s+agents|(?:run\s+)?more\s+in\s+parallel|use\s+(?:all|more\s+of)\s+(?:the\s+)?(?:machine|cpu|cores)/i;
+const WHY = /^\s*(?:why\s+(?:is\s+it|so|is\s+this|are\s+(?:we|they))\s+(?:so\s+)?(?:slow|stuck|taking\s+(?:so\s+)?long)|what'?s\s+(?:slowing|holding)\s+(?:it|things|us)\s*(?:down|up)?|diagnose|where\s+does\s+it\s+get\s+stuck)[\s?.!]*$/i;
 const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*(\(re: .*\)\s*)?$/i;
 const KEEP = /^\s*(keep (it )?paused|not now|leave it|later|no)\b[\s.!]*(\(re: .*\)\s*)?$/i;
 
@@ -514,6 +525,20 @@ export class Org {
     if (!run.org) this.revive(run);
     for (const c of run.org.chat) if (c.needs) c.answered = true; // anything you say answers the open questions
     if (GITHUB.test(text) || GIT_INIT.test(text) || COMMIT.test(text) || PUSH.test(text)) { this.chat(run, 'user', text); this.gitDo(run, text); return { replied: true }; }
+    const quick = (x) => { this.chat(run, 'user', text); this.chat(run, 'director', x); return { replied: true }; };
+    if (END.test(text)) { this.chat(run, 'user', text); if (run.status !== 'running') return quick('It is already stopped. Accepted work stays; say "continue" if you change your mind.'); this.chat(run, 'director', 'Stopping it now. Accepted work stays; say "continue" to pick it up again.', { note: true }); clearTimeout(run.org.wake); this.halt(run); return { stopped: true }; }
+    if (run.approval && APPROVE.test(text)) { this.chat(run, 'user', text); this.approve(run.id, { ok: true }); return { approved: true }; }
+    if (THANKS.test(text) && !run.org.chat.slice(-3).some((c) => c.needs && !c.answered)) return quick(run.status === 'running' ? 'On it.' : '👍');
+    if (ETA.test(text)) return quick(this.eta(run));
+    if (WHY.test(text)) return quick(this.diagnose(run));
+    if (LEFT.test(text) || STUCK.test(text)) return quick(this.quickStatus(run));
+    if (COST.test(text)) return quick(`${run.tokens ? `${Math.round(run.tokens / 1000)}k tokens` : 'No tokens counted yet'}${run.cost ? `, about $${run.cost.toFixed(2)} at API prices` : ''} in this chat${this.settings.maxCost ? ` (budget $${this.settings.maxCost})` : ''}.`);
+    if (FEWER.test(text) || MORE.test(text)) {
+      const now = this.swarm.cap?.() ?? (this.settings.maxAgents || 4);
+      const next = FEWER.test(text) ? Math.max(1, Math.floor(now / 2)) : Math.min(64, now + 2);
+      this.settings.maxAgents = next; this.swarm.emit?.({ kind: 'settings', settings: { ...this.settings } });
+      return quick(FEWER.test(text) ? `Easing off: at most ${next} agent${next > 1 ? 's' : ''} at once from now (running ones finish first). \`set agents 0\` goes back to automatic.` : `Up to ${next} agents at once from now, as memory allows.`);
+    }
     if (STATUS.test(text)) { this.chat(run, 'user', text); this.chat(run, 'director', this.quickStatus(run)); return { replied: true }; }
     if (PAUSE.test(text)) {
       this.chat(run, 'user', text);
@@ -559,8 +584,8 @@ export class Org {
    * commit what is there, push it, or publish it as a private GitHub repository.
    */
   gitDo(run, text) {
-    const dir = this.settings.dir; const say = (x) => this.chat(run, 'director', x);
-    const fresh = () => { this._repo = null; };
+    const dir = this.dirOf(run); const say = (x) => this.chat(run, 'director', x);
+    const fresh = () => { this._repos?.delete(dir); };
     if (GIT_INIT.test(text) || GITHUB.test(text)) {
       const r = wt.initRepo(dir); fresh();
       if (!r.ok) return say(`I could not make it a git repository: ${r.error}`);
@@ -588,6 +613,81 @@ export class Org {
     this.status(run, 'stopping', 'Pausing…');
     this.swarm.stop(run.id);
     setTimeout(() => { if (run.status === 'running') { this.swarm.end(run, 'stopped', 'paused'); this.pause(run); } }, 10000).unref?.();
+  }
+
+  /**
+   * Unblock a ticket: a task that makes what it is missing exist (a file, a build, a fix in code another ticket owns),
+   * then a fresh copy of the workspace for the ticket with the fix in it. Once per ticket; returns the feedback for its
+   * next attempt, or null when it could not be unblocked.
+   */
+  async unblock(run, s, t, blocker) {
+    if ((t.unblocks ?? 0) >= 1 || t.integrates || t.unblocking || run.abort.signal.aborted) return null;
+    t.unblocks = (t.unblocks ?? 0) + 1;
+    const [u] = this.makeTickets(run, s, [{
+      title: `Unblock ${t.id}: ${clip(blocker.split(/[;\n]|\.\s/)[0], 60)}`, role: 'engineer', difficulty: 'medium',
+      brief: `${t.id} ("${t.title}") cannot proceed. Its worker reported:\n${blocker}\n\nMake what it is missing exist and work in the workspace (a missing file or tool, a build that fails, a bug in code it depends on, a result it needs). Do not do ${t.id}'s own job; only remove the blocker, then show with commands that it is gone.\nFor context, ${t.id}'s brief: ${clip(t.brief, 1200)}`,
+      acceptance: [`What ${t.id} reported missing or broken now exists and works, shown with a command and its output`, `Nothing ${t.id} itself was asked to deliver is done here beyond what unblocking needs`],
+      deliverable: `the blocker of ${t.id} removed`,
+    }]);
+    u.unblocking = t.id;
+    this.chat(run, 'director', `${t.id} was blocked (${clip(blocker, 160)}). ${u.id} is fixing that now; ${t.id} carries on once it lands.`, { note: true });
+    this.setTicket(run, t, { status: 'waiting', note: `after ${u.id}, which removes its blocker` });
+    await this.ticket(run, s, u);
+    if (u.status !== 'accepted' || run.abort.signal.aborted) return null;
+    // the fix is in the workspace now: give the ticket a fresh copy that has it, keeping what it had written
+    let carried = '';
+    const repo = this.repo(run);
+    if (t.tree && repo) {
+      try {
+        const patch = wt.changes(t.tree);
+        if (patch.trim()) { const f = join(run.root, 'tickets', t.id, `before-unblock-${Date.now()}.patch`); writeFileSync(f, patch); carried = ` Your earlier changes are saved in ${f}; re-apply what still makes sense (git apply --3way ${f}).`; }
+        wt.close(repo, t.tree.path); t.tree = wt.open(repo, `${run.id}-${t.id}`); this.setTicket(run, t);
+      } catch { /* keeps the old copy */ }
+    }
+    t.extra = (t.extra ?? 0) + 1; // unblocking does not use up the ticket's attempts
+    this.setTicket(run, t, { note: `unblocked by ${u.id}` });
+    return `Your blocker was removed by ${u.id}: ${clip(u.attempts?.at(-1)?.summary ?? '', 800)}\nYou now work in a fresh copy of the workspace that includes that fix.${carried} Carry on with the ticket.`;
+  }
+
+  /** Where the time went and what is stuck, read from the chat's own record: no agent needed. */
+  diagnose(run) {
+    let ev = [];
+    try { ev = readFileSync(join(run.root, 'events.jsonl'), 'utf8').trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { /* nothing recorded */ }
+    const now = Date.now(); const min = (ms) => Math.round(ms / 60000);
+    const restarts = ev.filter((e) => e.kind === 'run.end' && e.status === 'interrupted').length;
+    const hist = new Map();
+    for (const e of ev) if (e.kind === 'org.ticket') { const h = hist.get(e.ticket.id) ?? []; if (h.at(-1)?.s !== e.ticket.status) h.push({ s: e.ticket.status, t: e.t }); hist.set(e.ticket.id, h); }
+    const waited = [];
+    for (const [id, h] of hist) { let w = 0; h.forEach((x, i) => { if (x.s === 'waiting') w += (h[i + 1]?.t ?? now) - x.t; }); if (w > 15 * 60000) waited.push([id, w]); }
+    waited.sort((a, b) => b[1] - a[1]);
+    const reworks = [...hist].map(([id, h]) => [id, h.filter((x) => x.s === 'rework').length]).filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1]);
+    const conflicts = ev.filter((e) => e.kind === 'org.msg' && e.msg?.from === 'system' && /conflict|overlaps with other accepted work/.test(e.msg.text)).map((e) => e.msg.ticket);
+    const T = run.org.tickets;
+    const blocked = [...T.values()].filter((t) => t.status === 'blocked');
+    const queued = ev.filter((e) => e.kind === 'agent.log' && e.logKind === 'sys' && /limit is|waiting for memory|all accounts limited/.test(e.text ?? '')).length;
+    const limits = ev.filter((e) => e.kind === 'agent.failover' || (e.kind === 'agent.log' && /hit your .*limit|rate.?limit/i.test(e.text ?? ''))).length;
+    const out = [];
+    if (restarts) out.push(`- **Restarts:** Ratchet was restarted ${restarts} time${restarts > 1 ? 's' : ''} while this ran; each cut off the work in flight.`);
+    if (waited.length) out.push(`- **Waiting on other tasks:** ${waited.slice(0, 5).map(([id, w]) => `${id} ${T.get(id)?.title ? `(${clip(T.get(id).title, 50)}) ` : ''}${min(w)} min`).join('; ')}. Long chains of tasks that need each other's results keep agents idle.`);
+    if (conflicts.length) out.push(`- **Overlapping changes:** ${[...new Set(conflicts)].join(', ')} changed the same files as other accepted work${[...new Set(conflicts)].length > 1 ? '' : ''}; these now go to an integration task, and tasks that edit the same files take turns.`);
+    if (reworks.length) out.push(`- **Sent back again and again:** ${reworks.slice(0, 5).map(([id, n]) => `${id} ×${n}`).join(', ')}. The brief or the acceptance may be too strict or unclear; ask the lead to narrow it.`);
+    if (blocked.length) out.push(`- **Blocked:** ${blocked.slice(0, 4).map((t) => `${t.id}: ${clip(t.note ?? '', 160)}`).join('\n  ')}`);
+    if (queued > 3) out.push(`- **Machine limit:** agents waited ${queued} times for room (the limit of agents at once, or memory). \`set agents <n>\` changes it.`);
+    if (limits) out.push(`- **Account limits:** ${limits} time${limits > 1 ? 's' : ''} an account ran out of quota and work moved elsewhere. /usage shows them.`);
+    return out.length ? `What has been slowing this down:\n${out.join('\n')}` : 'Nothing stands out: no long waits, overlaps, repeated rework or limits so far.';
+  }
+
+  /** How long the rest should take, from how long this chat's accepted tasks took and how many run at once. */
+  eta(run) {
+    const O = run.org; const ts = [...O.tickets.values()].filter((t) => t.cycle === O.cycle);
+    const open = ts.filter((t) => !TERMINAL.has(t.status));
+    if (run.status !== 'running') return open.length ? `It is paused with ${open.length} task${open.length > 1 ? 's' : ''} unfinished. Say "continue" to pick it up.` : 'Nothing is left to do in this chat.';
+    if (!open.length) return 'The tasks are done; the lead is wrapping up. A few minutes at most.';
+    const took = ts.filter((t) => t.status === 'accepted' && t.created).map((t) => (t.settledAt ?? t.updated ?? Date.now()) - t.created).filter((x) => x > 0 && x < 6 * 3600000);
+    const per = took.length ? took.reduce((a, b) => a + b, 0) / took.length : 20 * 60000;
+    const par = Math.max(1, Math.min(open.length, [...run.agents.values()].filter((a) => a.running).length || 1));
+    const mins = Math.round((Math.ceil(open.length / par) * per) / 60000);
+    return `Roughly ${mins < 90 ? `${Math.max(5, mins)} minutes` : `${(mins / 60).toFixed(1)} hours`} for the ${open.length} task${open.length > 1 ? 's' : ''} left (${par} at a time, about ${Math.round(per / 60000)} min each so far${took.length ? '' : ', a first guess'}). Rework or new findings can stretch it.`;
   }
 
   /** Where things stand, from what is already known: no agent needed, so it is instant. */
@@ -828,7 +928,7 @@ export class Org {
     this.status(run, 'planning', 'Reading your message');
     const res = await this.call(run, 'director', {
       id: `desk${++O.cseq}`, title: 'Read your message', parent: null, priority: true, efforts: { claude: 'low', codex: 'low', antigravity: 'low', opencode: 'low', gemini: 'low' }, 
-      prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.settings.dir}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\nSmall work: a change or check one person can finish in one sitting, clear enough to need no planning (fix this bug, add this flag, rename this, explain or verify one thing with a command, write one short file). Hand small work on as an express task with a brief, checkable acceptance criteria and the files it changes; everything bigger or open-ended goes to the team.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for small work:\n\`\`\`json\n{"work":true,"express":{"title":"plain words, at most 8","role":"engineer|researcher","brief":"self-contained instructions","acceptance":["checkable criterion"],"deliverable":"","files":[]}}\n\`\`\`\nor, for anything bigger:\n\`\`\`json\n{"work":true}\n\`\`\``,
+      prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.dirOf(run)}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\nSmall work: a change or check one person can finish in one sitting, clear enough to need no planning (fix this bug, add this flag, rename this, explain or verify one thing with a command, write one short file). Hand small work on as an express task with a brief, checkable acceptance criteria and the files it changes; everything bigger or open-ended goes to the team.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for small work:\n\`\`\`json\n{"work":true,"express":{"title":"plain words, at most 8","role":"engineer|researcher","brief":"self-contained instructions","acceptance":["checkable criterion"],"deliverable":"","files":[]}}\n\`\`\`\nor, for anything bigger:\n\`\`\`json\n{"work":true}\n\`\`\``,
     });
     if (run.abort.signal.aborted || !res.ok) return null;
     const j = extractJson(res.text);
@@ -880,7 +980,11 @@ export class Org {
       // resuming after a restart: keep accepted tickets, put the unfinished ones back in the queue (their attempts stay)
       s.resume = false;
       const open = left.filter((t) => !TERMINAL.has(t.status));
-      for (const t of open) this.setTicket(run, t, { status: 'queued', note: t.attempts.length ? `resumed after ${t.attempts.length} attempt(s)` : 'resumed' });
+      for (const t of open) {
+        const done = t.tree && existsSync(t.tree.path) ? wt.changedFiles(t.tree) : [];
+        t.resumedWork = done.length ? `${done.slice(0, 15).join(', ')}${done.length > 15 ? ` and ${done.length - 15} more` : ''}` : '';
+        this.setTicket(run, t, { status: 'queued', note: t.attempts.length ? `resumed after ${t.attempts.length} attempt(s)` : 'resumed' });
+      }
       this.setStream(run, s, { status: 'active' });
       this.msg(run, { from: s.id, to: 'team', kind: 'plan', stream: s.id, text: `Resumed: ${left.length - open.length} ticket(s) already settled, ${open.length} back in the queue.` });
       return this.waves(run, s, open);
@@ -969,19 +1073,25 @@ export class Org {
     const O = run.org;
     const signal = run.abort.signal;
     const running = new Map();
-    const locked = new Set();
+    // files are owned by one ticket at a time across the whole chat, worktrees or not: a ticket that would edit a file
+    // another one is editing starts after that one is merged, from the merged result, so the two never conflict
+    const locked = (O.fileLocks ??= new Map());
     for (;;) {
       if (signal.aborted) return;
+      let held = 0;
       for (const t of tickets) {
         if (t.status !== 'queued' && t.status !== 'waiting') continue;
         const deps = t.deps.map((d) => O.tickets.get(d)).filter(Boolean);
         const dead = deps.find((d) => TERMINAL.has(d.status) && d.status !== 'accepted');
         if (dead) { this.setTicket(run, t, { status: 'dropped', note: `${dead.id} was not accepted` }); this.msg(run, { from: s.id, to: t.id, kind: 'decision', ticket: t.id, text: `Dropped: depends on ${dead.id}, which was ${dead.status}.` }); continue; }
         if (!deps.every((d) => d.status === 'accepted')) { if (t.status !== 'waiting') this.setTicket(run, t, { status: 'waiting' }); continue; }
-        if ((!this.trees(run) && t.files.some((f) => locked.has(f))) || running.size >= parallel) continue;
-        t.files.forEach((f) => locked.add(f));
-        running.set(t.id, this.ticket(run, s, t).catch((e) => this.setTicket(run, t, { status: 'failed', note: e.message })).finally(() => { t.files.forEach((f) => locked.delete(f)); running.delete(t.id); }));
+        const owner = t.files.map((f) => locked.get(f)).find((x) => x && x !== t.id);
+        if (owner) { held++; if (t.status !== 'waiting' || t.note !== `after ${owner}, which edits the same files`) this.setTicket(run, t, { status: 'waiting', note: `after ${owner}, which edits the same files` }); continue; }
+        if (running.size >= parallel) continue;
+        t.files.forEach((f) => locked.set(f, t.id));
+        running.set(t.id, this.ticket(run, s, t).catch((e) => this.setTicket(run, t, { status: 'failed', note: e.message })).finally(() => { t.files.forEach((f) => { if (locked.get(f) === t.id) locked.delete(f); }); running.delete(t.id); }));
       }
+      if (!running.size && held) { await new Promise((r) => setTimeout(r, 1500)); continue; } // waiting on another workstream's ticket
       if (!running.size) {
         // anything still waiting has a cycle or a dependency outside this wave that will never be accepted
         for (const t of tickets) if (t.status === 'waiting' || t.status === 'queued') this.setTicket(run, t, { status: 'dropped', note: 'its dependencies can never be met' });
@@ -1001,20 +1111,31 @@ export class Org {
   /** Whether tickets get their own copy of the workspace (any folder, while git is installed; worktrees: false turns it off). */
   trees(run) {
     if (this.settings.worktrees === false || this.settings.mock && !this.settings.mockWorktrees) return false;
-    return !!this.repo();
+    return !!this.repo(run);
   }
 
   /** The git store behind the copies: the workspace's own repository, or a private shadow store for a plain folder. */
-  repo() {
-    const dir = this.settings.dir;
-    if (this._repo?.key !== dir) { let r = null; try { r = wt.repoFor(dir); } catch { r = null; } this._repo = { key: dir, r }; }
-    return this._repo.r;
+  repo(run) {
+    const dir = this.dirOf(run);
+    this._repos ??= new Map();
+    if (!this._repos.has(dir)) { let r = null; try { r = wt.repoFor(dir); } catch { r = null; } this._repos.set(dir, r); }
+    return this._repos.get(dir);
+  }
+
+  /** Whether more than one model family is signed in: reviews then cross families; with one, a separate agent reviews. */
+  multiFamily() { return new Set(this.swarm.pool.list().filter((a) => a.enabled !== false && a.authed !== false).map((a) => a.harness)).size > 1; }
+
+  /** The folder a chat works in: fixed when it starts, whatever folder Ratchet is showing later. */
+  dirOf(run) {
+    if (run?.dir) return run.dir;
+    const i = run?.root?.indexOf('/.ratchet/runs/') ?? -1;
+    return i > 0 ? run.root.slice(0, i) : this.settings.dir;
   }
 
   /** Work a ticket in its own worktree when the workspace is a git repo; merge it on acceptance, discard it otherwise. */
   async ticket(run, s, t, note = '') {
     if (!this.trees(run)) return this.work(run, s, t, note);
-    const repo = this.repo();
+    const repo = this.repo(run);
     if (!t.tree || !existsSync(t.tree.path)) {
       try { t.tree = wt.open(repo, `${run.id}-${t.id}`); this.setTicket(run, t); } catch (e) { t.tree = null; this.chat(run, 'director', `Could not make a worktree for ${t.id} (${clip(e.message, 200)}); it works in the workspace itself.`, { note: true }); return this.work(run, s, t, note); }
     }
@@ -1024,7 +1145,7 @@ export class Org {
   /** Bring an accepted ticket's changes into the workspace, or throw a finished ticket's worktree away. */
   async settle(run, s, t) {
     const tree = t.tree; if (!tree || !TERMINAL.has(t.status)) return;
-    const repo = this.repo(); if (!repo) return;
+    const repo = this.repo(run); if (!repo) return;
     if (t.status !== 'accepted') return; // kept until the chat ends, in case you accept it after all
     let m;
     // accepted work becomes a commit of yours (no agent named in it), pushed when the branch has a remote
@@ -1038,9 +1159,26 @@ export class Org {
       if (m.commit?.error) this.chat(run, 'director', `${t.title} was merged but not committed: ${m.commit.error}`, { note: true });
       if (m.push && !m.push.ok && m.push.error && !run.org.pushWarned) { run.org.pushWarned = true; this.chat(run, 'director', `Committed, but the push failed: ${m.push.error}. Commits stay local until it works; \`set push off\` stops trying.`, { note: true }); }
     } else {
-      this.setTicket(run, t, { merged: null, note: `accepted, but its changes conflict with the workspace; kept in ${tree.path}` });
-      this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} was accepted but its changes conflict with what is in the workspace now, so they were not applied. The worktree is kept at ${tree.path}.\n${clip(m.conflict ?? '', 400)}` });
-      this.chat(run, 'director', `${t.id} was accepted but could not be merged cleanly; its worktree is kept at ${tree.path} for you to look at.`, { note: true });
+      // accepted work is never dropped: an engineer brings both sides together in a fresh copy of the workspace
+      const files = m.conflicts?.length ? m.conflicts : (m.files ?? []);
+      let patchFile = '';
+      try { const d = join(run.root, 'tickets', t.id); mkdirSync(d, { recursive: true }); patchFile = join(d, 'accepted.patch'); writeFileSync(patchFile, wt.changes(tree)); } catch { patchFile = ''; }
+      this.setTicket(run, t, { merged: null, note: `accepted; its changes overlap with other accepted work in ${files.join(', ')}, so they are being integrated` });
+      this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} was accepted but overlaps with other accepted work in ${files.join(', ')}; an integration task brings both together.` });
+      if (t.integrates || !s || run.abort.signal.aborted) {
+        this.chat(run, 'director', `${t.id} was accepted but still overlaps with other work in ${files.join(', ')}; its copy is kept at ${tree.path}${patchFile ? ` and its changes in ${patchFile}` : ''}.`, { note: true });
+        return;
+      }
+      const [it] = this.makeTickets(run, s, [{
+        title: `Integrate ${t.id} into the workspace`, role: 'engineer', files, difficulty: 'medium',
+        brief: `${t.id} ("${t.title}") was accepted, but other accepted work changed the same parts of ${files.join(', ')} after it started, so its changes could not be applied automatically.\nIts accepted changes: ${patchFile ? `the patch ${patchFile}` : 'see below'} (its full copy is at ${tree.path}; compare with: git -C ${tree.path} diff ${tree.base}).\nBring ${t.id}'s changes into the current workspace so that BOTH what is there now and what ${t.id} added keep working. Do not drop either side; where they truly disagree, keep the behaviour each ticket's acceptance asked for. Then build and run the existing checks and tests.\n${t.id}'s brief, for what it had to achieve: ${clip(t.brief, 1500)}`,
+        acceptance: [`${t.id}'s accepted changes are present in ${files.join(', ')}`, 'What the workspace already had before still works (no earlier accepted change is lost)', 'It builds and the existing checks and tests pass, shown with commands and output'],
+        deliverable: `${files.join(', ')} with both sides combined`,
+      }]);
+      it.integrates = t.id;
+      this.chat(run, 'director', `${t.id} overlapped with other accepted work in ${files.join(', ')}; ${it.id} is combining both now.`, { note: true });
+      await this.ticket(run, s, it);
+      if (it.status === 'accepted') { wt.close(repo, tree.path); t.tree = null; this.setTicket(run, t, { merged: files, note: `integrated by ${it.id}` }); }
     }
   }
 
@@ -1051,12 +1189,15 @@ export class Org {
     for (const s of O.streams) if (['planning', 'active', 'review'].includes(s.status)) this.setStream(run, s, { status: 'paused' });
   }
 
-  /** When a chat ends: throw away the worktrees of tickets that were not accepted (conflicted accepted ones stay). */
+  /**
+   * When a chat ends: throw away the worktrees of tickets that are over and were not accepted (rejected, dropped,
+   * failed). Paused, unfinished and blocked ones keep theirs, so "continue" picks up the work already done.
+   */
   sweep(run) {
     if (run.status === 'interrupted' || !run.org) return;
     for (const t of run.org.tickets.values()) {
-      if (!t.tree || t.status === 'accepted' || (!TERMINAL.has(t.status) && run.status === 'running')) continue;
-      const repo = this.repo(); if (repo) wt.close(repo, t.tree.path); t.tree = null; this.setTicket(run, t);
+      if (!t.tree || !['rejected', 'dropped', 'failed'].includes(t.status)) continue;
+      const repo = this.repo(run); if (repo) wt.close(repo, t.tree.path); t.tree = null; this.setTicket(run, t);
     }
   }
 
@@ -1067,9 +1208,9 @@ export class Org {
     const signal = run.abort.signal;
     const dir = join(run.root, 'tickets', t.id);
     mkdirSync(dir, { recursive: true });
-    const maxAttempts = limits.rework + 1 + (t.extra ?? 0);
     let feedback = note;
-    while (t.attempts.length < maxAttempts) {
+    const maxA = () => limits.rework + 1 + (t.extra ?? 0); // grows when unblocking or you ask for more
+    while (t.attempts.length < maxA()) {
       if (signal.aborted || (t.attempts.length && TERMINAL.has(t.status))) return; // you decided it while it was being reworked
       const n = t.attempts.length + 1;
       const prev = t.attempts.at(-1);
@@ -1080,12 +1221,12 @@ export class Org {
         id: wid, title: `${t.id} ${t.title}${n > 1 ? ` (attempt ${n})` : ''}`, parent: `lead.${s.id}`,
         // cheap first, stronger only where review found problems: effort climbs one level per rework
         efforts: { claude: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.claude), codex: effortFor(t.difficulty, n, O.roster.roles[t.role].efforts?.codex) },
-        models: n > 1 && n === maxAttempts && !O.roster.roles[t.role].models?.claude ? { claude: 'opus' } : {},
-        handoverExtra: () => (t.tree ? `\nFiles changed so far in this ticket's worktree: ${wt.changedFiles(t.tree).join(', ') || 'none'}\nNotes so far: ${changesText(t.tree.path, [], dir).trim()}` : changesText(this.settings.dir, t.files, dir)),
+        models: n > 1 && n === maxA() && !O.roster.roles[t.role].models?.claude ? { claude: 'opus' } : {},
+        handoverExtra: () => (t.tree ? `\nFiles changed so far in this ticket's worktree: ${wt.changedFiles(t.tree).join(', ') || 'none'}\nNotes so far: ${changesText(t.tree.path, [], dir).trim()}` : changesText(this.dirOf(run), t.files, dir)),
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
         // the last rework attempt goes to a different harness: a fresh model often unsticks a ticket
-        avoidHarness: n > 1 && n === maxAttempts ? prev?.harness : null,
-        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a reviewer from another model family will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit or push: Ratchet commits accepted work in the user's name. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'} Never commit, push or add yourself as an author: Ratchet commits accepted work in the user's name, with no co-author lines.\n${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nThe user watches your log and is not an expert in your tools. Before each step, say in one plain sentence what you are doing and why; after a result, one plain sentence on what it showed. Keep a short plan of 3 to 6 steps and post it at the start and again whenever a step finishes, exactly in this form:\nPlan:\n- [x] a finished step\n- [ ] the next step\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"results":[{"what":"the variant you measured, in a few words","metric":"what was measured, on what data","value":0,"baseline":0,"where":"local|colab|kaggle|other"}],"status":"done|blocked","blocker":""}\n\`\`\`\nList in "results" every number you measured that bears on the goal (leave it empty if you measured nothing).`,
+        avoidHarness: n > 1 && n === maxA() ? prev?.harness : null,
+        prompt: `[[ROLE:org-work]]\nYou are ${t.role === 'engineer' ? 'an engineer' : 'a researcher'} in an AI organisation. Your project lead (workstream ${s.id} "${s.title}") assigned you ticket ${t.id}: ${t.title}\n\nBrief:\n${t.brief}\n\nAcceptance criteria (a separate reviewer will check every one against your evidence):\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nDeliverable: ${t.deliverable || 'see the brief'}\n${t.tree ? `You work in your own copy of the workspace (a git worktree at ${t.tree.path}); change what the ticket needs there. Your changes reach the real workspace only if the reviewer accepts them. Do not commit or push: Ratchet commits accepted work in the user's name. Large data, ignored folders (data, virtualenvs) and big files are links to the real workspace: read them freely, but write new outputs as new files rather than overwriting shared ones. Other agents work at the same time: anything only one can use at once (a Colab runtime, a GPU, a Kaggle kernel slot, a port) you take with: mkdir -p ~/.ratchet/locks && flock ~/.ratchet/locks/<name>.lock <command> (so you wait your turn instead of colliding); never stop or reuse a session another agent started. Do not wait long on outside capacity: if a GPU, Colab runtime, remote kernel or API is unavailable for 15 minutes, stop retrying and carry on without it (a smaller run on the CPU you have, or a subsample), saying plainly what you could not run. Keep long jobs bounded too: time a small slice first and cut the size so the run finishes within about 20 minutes.${t.files.length ? ` Expected files: ${t.files.join(', ')}.` : ''}` : t.files.length ? `Workspace files this ticket may modify: ${t.files.join(', ')}. Colleagues are editing other files at the same time; do not modify files outside this list unless the brief requires it.` : 'Do not modify existing workspace files unless the brief requires it; colleagues are working in the same folder.'} Never commit, push or add yourself as an author: Ratchet commits accepted work in the user's name, with no co-author lines.\n${t.resumedWork ? `\nThis ticket was cut off mid-attempt when Ratchet restarted. Your copy still holds the work done so far (changed: ${t.resumedWork}). Read it, check what is finished, and carry on from there; do not start over.\n` : ''}${prev ? `\nThis is attempt ${n}. Your previous submission was sent back.\nPrevious summary: ${clip(prev.summary, 1500)}\nFeedback to address, point by point:\n${feedback}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'worker')}${t.role === 'researcher' ? 'Work from primary evidence: read the papers, code and data, run the experiments, cite exactly. Think first: write your hypotheses and what would prove them wrong in your notes before experimenting.' : 'Build it properly: run the tests or checks, measure against the baseline when performance matters, and show the exact commands and their decisive output.'}\nWrite notes and artifacts under ${dir}/.\n\nThe user watches your log and is not an expert in your tools. Before each step, say in one plain sentence what you are doing and why; after a result, one plain sentence on what it showed. Keep a short plan of 3 to 6 steps and post it at the start and again whenever a step finishes, exactly in this form:\nPlan:\n- [x] a finished step\n- [ ] the next step\n\nFinish with a short summary, then ONE JSON block:\n\`\`\`json\n{"summary":"what you did and the result","artifacts":["paths"],"evidence":[{"claim":"","source":"url | file:line | command and its decisive output"}],"results":[{"what":"the variant you measured, in a few words","metric":"what was measured, on what data","value":0,"baseline":0,"where":"local|colab|kaggle|other"}],"status":"done|blocked","blocker":""}\n\`\`\`\nList in "results" every number you measured that bears on the goal (leave it empty if you measured nothing).`,
       });
       if (signal.aborted) return;
       const rec = run.agents.get(wid) ?? run.agents.get(`${wid}~`) ?? {};
@@ -1096,7 +1237,7 @@ export class Org {
         evidence: (Array.isArray(j?.evidence) ? j.evidence : []).slice(0, 20).map((e) => ({ claim: clip(e.claim, 400), source: clip(e.source, 400) })), review: null,
         results: (Array.isArray(j?.results) ? j.results : []).filter((x) => x && Number.isFinite(Number(x.value))).slice(0, 12).map((x) => ({ what: clip(x.what, 160), metric: clip(x.metric, 160), value: Number(x.value), baseline: Number.isFinite(Number(x.baseline)) && x.baseline !== null && x.baseline !== '' ? Number(x.baseline) : null, where: clip(x.where, 20) || whereOf(rec) })),
       };
-      t.attempts.push(attempt);
+      t.attempts.push(attempt); t.resumedWork = '';
       if (TERMINAL.has(t.status)) { this.setTicket(run, t); return; } // you accepted or rejected it while it ran
       if (!work.ok && INFRA_RE.test(work.error ?? '') && (t.infra ?? 0) < 2) {
         // the run broke, not the idea: try again without using up an attempt
@@ -1106,7 +1247,15 @@ export class Org {
         continue;
       }
       if (!work.ok) { this.setTicket(run, t, { status: 'failed', note: work.error }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Failed: ${work.error}` }); return; }
-      if (j?.status === 'blocked') { this.setTicket(run, t, { status: 'blocked', note: clip(j.blocker, 600) }); this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Blocked: ${j.blocker ?? ''}` }); return; }
+      if (j?.status === 'blocked') {
+        this.msg(run, { from: wid, to: s.id, kind: 'note', ticket: t.id, text: `Blocked: ${j.blocker ?? ''}` });
+        // a manager does not let work sit blocked: fix what is missing, then try again on top of the fix
+        const fixed = await this.unblock(run, s, t, clip(j.blocker ?? attempt.summary ?? '', 1500));
+        if (fixed) { feedback = fixed; continue; }
+        this.setTicket(run, t, { status: 'blocked', note: clip(j.blocker, 600) });
+        this.ask(run, { question: `${t.id} "${clip(t.title, 80)}" is still blocked after the team tried to unblock it: ${clip(j.blocker ?? '', 300)} What should happen?`, options: ['Drop it and carry on', 'I will fix it, then say continue', 'Try a different approach'] });
+        return;
+      }
       this.msg(run, { from: wid, to: 'review', kind: 'submission', ticket: t.id, text: attempt.summary });
       if (t.userAccept) { t.userAccept = false; this.setTicket(run, t, { status: 'accepted', override: 'accepted by you' }); this.chat(run, 'director', `${t.id} finished and is accepted, as you asked.`, { note: true }); return; }
 
@@ -1116,7 +1265,7 @@ export class Org {
       const rv = await this.call(run, 'reviewer', {
         id: rid, title: `Review ${t.id}${n > 1 ? ` (attempt ${n})` : ''}`, parent: wid, avoidHarness: attempt.harness,
         ...(t.tree ? { cwd: t.tree.path, addDirs: [dir] } : {}),
-        prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, from a different model family than the author. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources. A criterion counts as met only with an anchor: the file and line, the command you ran with its output, or the URL where you confirmed it yourself.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxAttempts}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked","anchor":"where you saw it: file:line, the command you ran and its decisive output, or a URL"}],"feedback":"specific instructions for the author"}\n\`\`\``,
+        prompt: `[[ROLE:org-review]]\nYou are a reviewer (QA) in an AI organisation, ${this.multiFamily() ? 'from a different model family than the author' : 'a separate agent who did not write it; only one model family is signed in, so you share the author\'s blind spots: be especially sceptical, rerun the decisive checks yourself and do not take its claims on trust'}. Check this submission for ticket ${t.id} "${t.title}" against its acceptance criteria. Do not trust the summary: open the artifacts, re-run the commands that matter, check the sources. A criterion counts as met only with an anchor: the file and line, the command you ran with its output, or the URL where you confirmed it yourself.\n\nBrief:\n${t.brief}\n\nAcceptance criteria:\n${t.acceptance.map((a, i) => `${i + 1}. ${a}`).join('\n')}\n\nSubmission (attempt ${n} of at most ${maxA()}):\n${attempt.summary}\nArtifacts: ${attempt.artifacts.join(', ') || 'none listed'}\nEvidence:\n${attempt.evidence.map((e) => `- ${e.claim} | ${e.source}`).join('\n') || '- none given'}\nTicket folder: ${dir}\n${userNote ? `\nThe user added: ${userNote}\n` : ''}\n${this.swarm.ctx(run)}\n\n${modeRules(run.mode, 'verify')}Verdict: "accept" only if every criterion is met with evidence you checked yourself; "revise" if the work is on track but incomplete or wrong in ways that can be fixed (give specific, actionable feedback); "reject" if the approach cannot meet the ticket (say why and what should be done instead). Score the work 0-10.\nReply with ONLY:\n\`\`\`json\n{"verdict":"accept|revise|reject","score":7,"criteria":[{"n":1,"met":true,"note":"what you checked","anchor":"where you saw it: file:line, the command you ran and its decisive output, or a URL"}],"feedback":"specific instructions for the author"}\n\`\`\``,
       });
       if (signal.aborted) return;
       const rrec = run.agents.get(rid) ?? run.agents.get(`${rid}~`) ?? {};
@@ -1130,8 +1279,8 @@ export class Org {
       feedback = g.feedback;
       this.setTicket(run, t);
     }
-    this.setTicket(run, t, { status: 'rejected', note: `Out of rework attempts (${maxAttempts}).` });
-    this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} used all ${maxAttempts} attempts without acceptance; escalated to the lead.` });
+    this.setTicket(run, t, { status: 'rejected', note: `Out of rework attempts (${maxA()}).` });
+    this.msg(run, { from: 'system', to: s.id, kind: 'decision', ticket: t.id, text: `${t.id} used all ${maxA()} attempts without acceptance; escalated to the lead.` });
   }
 
   ticketLine(t) {
@@ -1156,7 +1305,7 @@ export class Org {
     O.streams.push(s);
     this.setStream(run, s);
     const [t] = this.makeTickets(run, s, [{ key: 'a', title, role: e.role === 'researcher' ? 'researcher' : 'engineer', brief: e.brief, acceptance: list(e.acceptance), deliverable: e.deliverable ?? '', files: list(e.files), deps: [], difficulty: 'low' }]);
-    this.chat(run, 'director', `Small enough to do directly: one ${t.role} on it, checked by a reviewer from another model family.`, { note: true });
+    this.chat(run, 'director', `Small enough to do directly: one ${t.role} on it, checked by ${this.multiFamily() ? 'a reviewer from another model family' : 'a separate reviewer'}.`, { note: true });
     this.status(run, 'working', title);
     await this.schedule(run, s, [t], 1);
     if (signal.aborted) return this.swarm.end(run, 'stopped');

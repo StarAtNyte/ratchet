@@ -73,7 +73,7 @@ export class State {
       case 'account': this.accounts.set(e.account.id, e.account); break;
       case 'account.remove': this.accounts.delete(e.id); break;
       case 'run.start': Object.assign(r, { task: e.task, status: 'running', t: e.t, dir: e.dir }); break;
-      case 'run.end': r.status = e.status; r.approval = null; break;
+      case 'run.end': r.status = e.status; r.approval = null; for (const a of r.agents.values()) a.live = false; break;
       case 'run.meta': r.title = e.title; break;
       case 'run.remove': this.runs.delete(e.runId); break;
       case 'org.start': r.org = true; r.task = e.goal; break;

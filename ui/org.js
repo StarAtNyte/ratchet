@@ -50,7 +50,7 @@ function onEvent(e) {
     case 'run.meta': { const r = run(e.runId); r.title = e.title ?? null; r.pinned = !!e.pinned; const c = S.spaces.flatMap((w) => w.chats).find((x) => x.id === e.runId); if (c) { c.title = e.title ?? null; c.pinned = !!e.pinned; } break; }
     case 'run.remove': { S.runs.delete(e.runId); for (const w of S.spaces) w.chats = w.chats.filter((x) => x.id !== e.runId); if (S.current === e.runId) select(null); break; }
     case 'run.start': { const r = run(e.runId); Object.assign(r, { task: e.task, mode: e.mode ?? r.mode, status: 'running', t: e.t ?? r.t, dir: e.dir ?? dirOf(e.root) ?? r.dir }); break; }
-    case 'run.end': { const r = run(e.runId); r.status = e.status; r.endNote = e.note; r.t1 = e.t ?? Date.now(); if (r.approval) r.approval = null; break; }
+    case 'run.end': { const r = run(e.runId); r.status = e.status; r.endNote = e.note; r.t1 = e.t ?? Date.now(); if (r.approval) r.approval = null; for (const a of r.agents.values()) if (a.status === 'running' || a.status === 'queued') a.status = 'done'; break; }
     case 'org.start': { const r = run(e.runId); Object.assign(r, { org: true, kind: 'org', goal: e.goal, mode: e.mode, independence: e.independence }); if (!e.restored) loadSpaces(); break; }
     case 'org.reopen': { const r = run(e.runId); r.status = 'running'; break; }
     case 'org.target': run(e.runId).target = e.target; break;

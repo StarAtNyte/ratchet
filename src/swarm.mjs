@@ -132,10 +132,13 @@ export class Swarm {
    * at most one per core, at least 2), and none starts while less than 1 GB is free, unless nothing else is running.
    * A priority agent (the lead answering you) may go one over the count.
    */
+  /** How many agents may run at once on this machine. */
+  cap() { return Number(this.settings.maxAgents) || Math.max(2, Math.min(availableParallelism(), Math.floor(totalmem() / 2 ** 31))); }
+
   room(priority = false) {
     if (this.settings.mock && !this.settings.maxAgents) return { ok: true };
     const running = this.pool.list().reduce((n, a) => n + (a.load || 0), 0);
-    const cap = Number(this.settings.maxAgents) || Math.max(2, Math.min(availableParallelism(), Math.floor(totalmem() / 2 ** 31)));
+    const cap = this.cap();
     if (running >= cap + (priority ? 1 : 0)) return { ok: false, why: `${running} agents running, this machine's limit is ${cap}; starts when one finishes` };
     const free = this.settings.mock ? Infinity : freemem();
     if (running > 0 && free < 2 ** 30 && !priority) return { ok: false, why: `waiting for memory: ${(free / 2 ** 30).toFixed(1)} GB free, starts when an agent finishes` };
@@ -380,7 +383,7 @@ export class Swarm {
     if (!id) { do id = `r${Date.now().toString(36).slice(-4)}${++this.seq}`; while (this.runs.has(id)); }
     const root = reuse?.root ?? join(this.settings.dir, '.ratchet', 'runs', `${Date.now().toString(36)}-${id}`);
     mkdirSync(join(root, 'findings'), { recursive: true });
-    const run = { id, task, kind, mode: reuse?.mode ?? mode, root, agents: new Map(), claims: [], abort: new AbortController(), status: 'running', report: null, cache: reuse?.cache ?? new Map(), results: reuse?.results ?? {} };
+    const run = { id, task, kind, mode: reuse?.mode ?? mode, root, dir: reuse?.dir ?? this.settings.dir, agents: new Map(), claims: [], abort: new AbortController(), status: 'running', report: null, cache: reuse?.cache ?? new Map(), results: reuse?.results ?? {} };
     this.runs.set(id, run);
     if (!reuse) writeFileSync(join(root, 'meta.json'), JSON.stringify({ id, task, kind, mode, started: Date.now() }));
     this.emit({ kind: 'run.start', runId: id, task, dir: this.settings.dir, root, mode: run.mode });
@@ -411,7 +414,7 @@ export class Swarm {
       const report = events.find((e) => e.kind === 'run.report')?.markdown ?? null;
       const claims = [];
       for (const e of events) if (e.kind === 'claims') for (const c of e.claims) { const i = claims.findIndex((x) => x.id === c.id); if (i >= 0) claims[i] = c; else claims.push(c); }
-      const run = { id, task: start.task, kind: meta.kind ?? 'research', mode: meta.mode ?? 'research', root, agents: new Map(), claims, abort: new AbortController(), status: ended ? ended.status : 'interrupted', report, cache: new Map(), results: {}, restored: true };
+      const run = { id, task: start.task, kind: meta.kind ?? 'research', mode: meta.mode ?? 'research', root, dir: start.dir ?? dir.slice(0, -'/.ratchet/runs'.length), agents: new Map(), claims, abort: new AbortController(), status: ended ? ended.status : 'interrupted', report, cache: new Map(), results: {}, restored: true };
       for (const e of events) if (e.kind === 'agent.start') run.agents.set(e.id, { id: e.id, role: e.role, title: e.title, parent: e.parent });
       if (meta.title) run.title = meta.title;
       if (meta.pinned) run.pinned = true;
@@ -541,6 +544,7 @@ export class Swarm {
     // Ratchet itself going down is not you stopping the chat: it stays interrupted, and the next start resumes it
     if (this.shuttingDown && status === 'stopped') { status = 'interrupted'; note = 'Ratchet stopped mid-run; when Ratchet starts again it asks before carrying on'; }
     run.status = status;
+    for (const a of run.agents.values()) if (a.running || a.status === 'running' || a.status === 'queued') { a.running = false; a.status = 'done'; this.emit({ kind: 'agent.end', runId: run.id, agentId: a.id, ok: false, error: status === 'interrupted' ? 'interrupted: Ratchet stopped' : 'stopped with the chat', t: Date.now() }); }
     this.emit({ kind: 'run.end', runId: run.id, status, note: note ?? null });
   }
 
@@ -568,7 +572,7 @@ export class Swarm {
   ctx(run) {
     const program = this.program();
     const cpu = this.settings.cpus ? `Compute budget: use at most ${this.settings.cpus} CPU cores in total, shared with other agents. Never start process pools or thread pools larger than that, and prefer one process; this machine is someone's workstation.\n` : '';
-    return `${program ? `Research program from the user (program.md), follow it:\n${program}\n\n` : ''}${cpu}Workspace folder: ${this.settings.dir}\nRun notes folder: ${run.root}\nOverall research task: ${run.task}${run.followups?.length ? `\nAdditional user instructions for subsequent work:\n${run.followups.map((text, i) => `${i + 1}. ${text}`).join('\n')}` : ''}`;
+    return `${program ? `Research program from the user (program.md), follow it:\n${program}\n\n` : ''}${cpu}Workspace folder: ${run.dir ?? this.settings.dir}\nRun notes folder: ${run.root}\nOverall research task: ${run.task}${run.followups?.length ? `\nAdditional user instructions for subsequent work:\n${run.followups.map((text, i) => `${i + 1}. ${text}`).join('\n')}` : ''}`;
   }
 
   async drive(run) {

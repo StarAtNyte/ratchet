@@ -503,3 +503,68 @@ test('your call on an unfinished task: accept takes it as soon as it is handed i
     await until(() => run.status !== 'running', 20000);
   } finally { delete process.env.RATCHET_MOCK_SLOW; }
 });
+
+test('merging accepted work: two tasks that changed different lines of one file both land; the same lines are left for integration', async () => {
+  const wt = await import('../src/worktree.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'ratchet-merge-'));
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+  writeFileSync(join(dir, 'a.txt'), `${lines.join('\n')}\n`);
+  const repo = wt.repoFor(dir);
+  const t1 = wt.open(repo, `m1-${Date.now()}`); const t2 = wt.open(repo, `m2-${Date.now()}`); const t3 = wt.open(repo, `m3-${Date.now()}`);
+  try {
+    writeFileSync(join(t1.path, 'a.txt'), `${lines.map((l, i) => (i === 2 ? 'first task' : l)).join('\n')}\n`);
+    writeFileSync(join(t2.path, 'a.txt'), `${lines.map((l, i) => (i === 25 ? 'second task' : l)).join('\n')}\n`);
+    writeFileSync(join(t3.path, 'a.txt'), `${lines.map((l, i) => (i === 2 ? 'third task' : l)).join('\n')}\n`);
+    writeFileSync(join(t2.path, 'new.txt'), 'new file\n');
+    assert.ok((await wt.merge(repo, t1)).ok);
+    const m2 = await wt.merge(repo, t2);
+    assert.ok(m2.ok, m2.conflict);
+    const now = readFileSync(join(dir, 'a.txt'), 'utf8');
+    assert.match(now, /first task/); assert.match(now, /second task/);
+    assert.equal(readFileSync(join(dir, 'new.txt'), 'utf8'), 'new file\n');
+    const m3 = await wt.merge(repo, t3);
+    assert.equal(m3.ok, false); assert.deepEqual(m3.conflicts, ['a.txt']);
+    assert.match(readFileSync(join(dir, 'a.txt'), 'utf8'), /first task/, 'nothing half-written on a conflict');
+  } finally { for (const t of [t1, t2, t3]) wt.close(repo, t.path); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a chat keeps its own folder when Ratchet switches to another one', async () => {
+  const { org, swarm, dir } = setup();
+  const run = org.start({ goal: 'make the kernel faster', size: 'quick' });
+  const other = mkdtempSync(join(tmpdir(), 'ratchet-other-'));
+  swarm.settings.dir = other;
+  assert.equal(org.dirOf(run), dir);
+  org.swarm.stop(run.id);
+  await until(() => run.status !== 'running', 20000);
+  rmSync(other, { recursive: true, force: true });
+});
+
+test('everyday phrases are understood at once: thanks, how long, what is left, cost, fewer agents, cancel it', async () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  await until(() => run.org.tickets.size > 0 && [...run.agents.values()].some((a) => a.running));
+  const agents = run.agents.size;
+  for (const [said, want] of [['thanks!', /On it/], ['how long will it take?', /minutes|hours|done|wrapping/], ["what's left?", /working|accepted/], ['how much has it cost?', /tokens/], ['too much cpu', /at most \d+ agent/]]) {
+    org.say(run.id, said);
+    assert.match(run.org.chat.at(-1).text, want, said);
+  }
+  assert.equal(run.agents.size, agents, 'no agent was started to answer');
+  org.swarm.settings.maxAgents = 0;
+  assert.deepEqual(org.say(run.id, 'cancel it'), { stopped: true });
+  await until(() => run.status !== 'running', 15000);
+});
+
+test('a blocked task is not left stuck: an unblock task fixes what it is missing, then it carries on', async () => {
+  const { org } = setup();
+  org.saveRoster({ roles: { director: { accounts: ['claude-1'] }, reviewer: { accounts: ['codex-1', 'antigravity-1'] } }, limits: { workstreams: 1, tickets: 1, rework: 2, waves: 1, cycles: 1, parallel: 1 } });
+  const run = org.start({ goal: 'fix the parser mockblock', size: 'quick' });
+  await until(() => [...run.org.tickets.values()].some((t) => /^Unblock T\d+/.test(t.title)), 90000);
+  const u = [...run.org.tickets.values()].find((t) => /^Unblock/.test(t.title));
+  const blocked = run.org.tickets.get(u.unblocking);
+  assert.ok(blocked, 'the unblock task names the ticket it frees');
+  await until(() => TERM(u) && (TERM(blocked) || blocked.attempts.length >= 2), 120000);
+  assert.ok(run.org.chat.some((c) => /is fixing that now/.test(c.text)), 'the chat says what is being done about it');
+  org.swarm.stop(run.id);
+  await until(() => run.status !== 'running', 20000);
+});
+const TERM = (t) => ['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status);

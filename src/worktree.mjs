@@ -12,7 +12,7 @@
  * paths go straight to the workspace (outputs and caches); everything else is isolated.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync, lstatSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync, statSync, symlinkSync, writeFileSync, lstatSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -236,6 +236,40 @@ const queue = new Map();
  * if the workspace moved on underneath (another ticket touched the same file), a three-way merge in a scratch
  * copy, and only a clean result is applied. Returns { ok, files, conflict, threeWay }.
  */
+/** File contents as bytes, or null when the file does not exist. */
+const readOr = (p) => { try { return readFileSync(p); } catch { return null; } };
+const baseOf = (repo, base, f) => { try { return execFileSync('git', ['-C', repo.dir, 'show', `${base}:${f}`], { env: { ...process.env, ...repo.env }, maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+const same = (a, b) => (a === null ? b === null : b !== null && a.equals(b));
+const binary = (b) => b !== null && b.subarray(0, 8000).includes(0);
+/**
+ * A three-way merge, file by file, against what the ticket started from: a file only the ticket changed is taken,
+ * one only the workspace changed is kept, and one both changed is merged line by line (git merge-file). Nothing is
+ * written unless every file merges cleanly. Returns { ok, files, threeWay } or { ok: false, files, conflicts, conflict }.
+ */
+export function mergeFiles(repo, tree, files) {
+  const out = []; const conflicts = [];
+  for (const f of files) {
+    const theirs = readOr(join(tree.path, f));
+    const base = baseOf(repo, tree.base, f);
+    const ours = readOr(join(repo.dir, f));
+    if (same(theirs, base) || same(ours, theirs)) continue; // nothing to bring
+    if (same(ours, base)) { out.push([f, theirs]); continue; } // only the ticket changed it
+    if (theirs === null || ours === null || binary(theirs) || binary(ours) || binary(base)) { conflicts.push(f); continue; } // deleted on one side, or binary, and changed on the other
+    const dir = mkdtempSync(join(tmpdir(), 'ratchet-merge-'));
+    try {
+      writeFileSync(join(dir, 'ours'), ours); writeFileSync(join(dir, 'base'), base ?? Buffer.alloc(0)); writeFileSync(join(dir, 'theirs'), theirs);
+      try { out.push([f, execFileSync('git', ['merge-file', '-p', join(dir, 'ours'), join(dir, 'base'), join(dir, 'theirs')], { maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] })]); }
+      catch (e) { if (e.status > 0) conflicts.push(f); else throw e; }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  if (conflicts.length) return { ok: false, files, conflicts, conflict: `both this ticket and the workspace changed the same lines of: ${conflicts.join(', ')}` };
+  for (const [f, data] of out) {
+    const p = join(repo.dir, f);
+    if (data === null) rmSync(p, { force: true }); else { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, data); }
+  }
+  return { ok: true, files, threeWay: true };
+}
+
 export function merge(repo, tree, opts = {}) {
   const run = async () => {
     const r = await apply();
@@ -249,15 +283,8 @@ export function merge(repo, tree, opts = {}) {
     const patch = changes(tree);
     if (!patch.trim()) return { ok: true, files: [] };
     const files = changedFiles(tree);
-    try { git(repo.dir, ['apply', '--whitespace=nowarn', '-'], { input: patch, env: repo.env }); return { ok: true, files }; } catch { /* try a three-way merge */ }
-    const scratch = open(repo, `merge-${Date.now()}`);
-    try {
-      try { git(scratch.path, ['apply', '--3way', '--whitespace=nowarn', '-'], { input: patch }); } catch (e) {
-        return { ok: false, files, conflict: String(e.stderr || e.message).split('\n').filter((l) => /conflict|error/i.test(l)).slice(0, 6).join('\n') || 'conflicting changes' };
-      }
-      const merged = changes(scratch);
-      try { git(repo.dir, ['apply', '--whitespace=nowarn', '-'], { input: merged, env: repo.env }); return { ok: true, files, threeWay: true }; } catch (e) { return { ok: false, files, conflict: String(e.stderr || e.message).slice(0, 400) }; }
-    } finally { close(repo, scratch.path); }
+    try { git(repo.dir, ['apply', '--whitespace=nowarn', '-'], { input: patch, env: repo.env }); return { ok: true, files }; } catch { /* the workspace moved on: merge file by file */ }
+    return mergeFiles(repo, tree, files);
   };
   const prev = queue.get(repo.dir) ?? Promise.resolve();
   const next = prev.then(run, run);

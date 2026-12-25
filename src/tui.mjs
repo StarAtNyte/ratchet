@@ -68,6 +68,7 @@ const COMMANDS = [
   ['set', '<key> <value>', 'agents, slots, push, autoresume…'],
   ['dir', '[path]', 'the workspace folder'],
   ['cost', '', 'tokens and spend of the open chat'],
+  ['diagnose', '', 'what has slowed this chat down and where it got stuck'],
   ['web', '', 'the same chats in the browser'],
   ['clear', '', 'clear the conversation view'],
   ['help', '', 'keys and commands'],
@@ -91,7 +92,7 @@ function welcome({ dir, on, roster, mock, started, chats, live }) {
   const m = mark();
   const w = Math.min((out.columns || 100) - 4, 78);
   const line = (s = '') => `${k.faint('│')} ${s}${' '.repeat(Math.max(0, w - 4 - width(s)))} ${k.faint('│')}`;
-  const team = on.length ? `${k.green(lead)} ${k.mute('leads')} ${k.faint('·')} ${k.amber((workers.length ? workers : [lead]).join(', '))} ${k.mute('work')} ${k.faint('·')} ${k.mute('reviews cross model families')}` : k.amber('no accounts yet: /account add claude, or ratchet models add');
+  const team = on.length ? `${k.green(lead)} ${k.mute('leads')} ${k.faint('·')} ${k.amber((workers.length ? workers : [lead]).join(', '))} ${k.mute('work')} ${k.faint('·')} ${k.mute(fams.length > 1 ? 'reviews cross model families' : 'a separate agent reviews')}` : k.amber('no accounts yet: /account add claude, or ratchet models add');
   const card = [
     k.faint(`╭${'─'.repeat(w - 2)}╮`),
     line(`${k.amber(m[0])}  ${k.b(k.text('Ratchet'))} ${k.faint(VERSION ? `v${VERSION}` : '')}`),
@@ -438,6 +439,7 @@ export async function tui({ cl, started, mock }) {
         if (cmd === 'status') agentsView(r); return;
       }
       case 'agents': return agentsView(need());
+      case 'diagnose': case 'why': return tell('diagnose');
       case 'usage': {
         cl.call('POST', '/api/usage').catch(() => {});
         const accts = [...st.accounts.values()].sort((x, y) => x.id.localeCompare(y.id, undefined, { numeric: true }));

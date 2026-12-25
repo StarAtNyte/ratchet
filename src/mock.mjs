@@ -174,6 +174,11 @@ async function mockOrg(role, prompt, step) {
     return json({ tickets });
   }
   if (role === 'org-work') {
+    // a goal that says "mockblock": the first try of each ticket reports it is blocked, so unblocking can be tested
+    if (/mockblock/i.test(prompt) && !/Unblock T\d+|Your blocker was removed/.test(prompt)) {
+      await step('text', 'The benchmark data file this needs is missing, so I cannot run it.');
+      return json({ summary: 'could not start: bench/data.json is missing', artifacts: [], evidence: [], results: [], status: 'blocked', blocker: 'bench/data.json is missing from the workspace' });
+    }
     const slow = Number(process.env.RATCHET_MOCK_SLOW ?? 1);
     await step('text', 'Plan:\n- [ ] Read the code and earlier attempts\n- [ ] Measure the baseline\n- [ ] Try the change and measure it\n- [ ] Write up the result');
     await step('text', 'I am reading the kernel and the earlier attempts first, so the measurement compares like with like.');
