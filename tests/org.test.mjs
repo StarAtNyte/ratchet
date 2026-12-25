@@ -387,3 +387,18 @@ test('the director briefs in plain words and keeps the target and the best resul
   assert.match(org.liveState(run), /Target: softmax latency/);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('small, clear work takes the express lane: one worker and a cross-family review, no planning or lead', async () => {
+  const { org, dir } = setup();
+  org.saveRoster({ roles: { director: { accounts: ['claude-1'] }, reviewer: { accounts: ['codex-1', 'antigravity-1'] } }, limits: { workstreams: 2, tickets: 3, rework: 1, waves: 1, cycles: 1, parallel: 3 } });
+  const run = org.start({ goal: 'fix the off-by-one in the softmax loop', mode: 'build' });
+  await until(() => run.status !== 'running');
+  assert.ok(['done', 'failed'].includes(run.status), run.status);
+  const ids = [...run.agents.keys()];
+  assert.ok(!ids.some((id) => /^(plan|lead\.|report)/.test(id)), `no planning, lead or report agents: ${ids.join(' ')}`);
+  const tickets = [...run.org.tickets.values()];
+  assert.equal(tickets.length, 1);
+  for (const a of tickets[0].attempts) if (a.review) assert.notEqual(a.review.harness, a.harness, 'still reviewed by another model family');
+  assert.ok(run.org.chat.some((c) => c.report && c.express));
+  rmSync(dir, { recursive: true, force: true });
+});

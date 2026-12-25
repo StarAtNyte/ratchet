@@ -142,6 +142,7 @@ const json = (o, pre = '') => ({ ok: true, text: `${pre}\n\`\`\`json\n${JSON.str
 async function mockOrg(role, prompt, step) {
   if (role === 'org-desk') {
     const last = /\nuser: ([^\n]*)\n(?![\s\S]*\nuser: )/.exec(prompt)?.[1] ?? '';
+    if (/^(fix|rename|add a flag|typo)\b/i.test(last.trim())) return json({ work: true, express: { title: 'Fix the off-by-one in the loop', role: 'engineer', brief: last, acceptance: ['the loop covers every element', 'tests pass'], deliverable: 'the fix', files: ['src/kernel.py'] } });
     if (!/^(hi|hello|hey|halo)\b|\?|what is|who are you|cool|thanks/i.test(last.trim())) return { ok: true, text: '```json\n{"work":true}\n```' };
     await step('text', 'Conversation, not work: answering directly.');
     return { ok: true, text: '```json\n{"work":false,"reply":"Hi! This workspace holds a small softmax kernel and its benchmark. Give me a goal and I will set up the team."}\n```' };

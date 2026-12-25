@@ -16,6 +16,7 @@
  * workstream, rework attempts per ticket, follow-up waves per workstream and cycles per goal.
  */
 import { basename, join } from 'node:path';
+import { availableParallelism, totalmem } from 'node:os';
 import * as wt from './worktree.mjs';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -679,6 +680,7 @@ export class Org {
       const plan = await this.plan(run);
       if (signal.aborted) return this.swarm.end(run, 'stopped');
       if (!plan) return this.swarm.end(run, 'failed', 'the director produced no plan');
+      if (plan.express) { await this.express(run, plan.express); return; }
       if (plan.answer && !plan.workstreams.length) { O.cycle--; this.status(run, 'idle', 'Answered'); return this.swarm.end(run, 'done', 'answered'); } // conversation does not use up a cycle
       if (plan.done || !plan.workstreams.length) { this.status(run, 'done', 'The director judged the goal met.'); return this.swarm.end(run, 'done'); }
 
@@ -725,10 +727,11 @@ export class Org {
     this.status(run, 'planning', 'Reading your message');
     const res = await this.call(run, 'director', {
       id: `desk${++O.cseq}`, title: 'Read your message', parent: null,
-      prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.settings.dir}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for work:\n\`\`\`json\n{"work":true}\n\`\`\``,
+      prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.settings.dir}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\nSmall work: a change or check one person can finish in one sitting, clear enough to need no planning (fix this bug, add this flag, rename this, explain or verify one thing with a command, write one short file). Hand small work on as an express task with a brief, checkable acceptance criteria and the files it changes; everything bigger or open-ended goes to the team.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for small work:\n\`\`\`json\n{"work":true,"express":{"title":"plain words, at most 8","role":"engineer|researcher","brief":"self-contained instructions","acceptance":["checkable criterion"],"deliverable":"","files":[]}}\n\`\`\`\nor, for anything bigger:\n\`\`\`json\n{"work":true}\n\`\`\``,
     });
     if (run.abort.signal.aborted || !res.ok) return null;
     const j = extractJson(res.text);
+    if (j?.work === true && j.express && typeof j.express === 'object' && String(j.express.brief ?? '').trim()) return { express: j.express };
     return j && j.work !== true && String(j.reply ?? '').trim() ? String(j.reply).trim() : null;
   }
 
@@ -737,6 +740,7 @@ export class Org {
     if (!O.streams.filter((s) => s.cycle === O.cycle).length) {
       const quick = await this.desk(run);
       if (run.abort.signal.aborted) return null;
+      if (quick?.express) return { express: quick.express, workstreams: [] };
       if (quick) { this.chat(run, 'director', quick); return { reply: quick, answer: true, done: false, workstreams: [] }; }
     }
     const { limits } = O.roster;
@@ -784,7 +788,7 @@ export class Org {
     const leadId = `lead.${s.id}`;
     const res = await this.call(run, 'lead', {
       id: leadId, title: `Lead: ${s.title}`, parent: `plan${O.cycle}`,
-      prompt: `[[ROLE:org-lead]]\nYou are the project lead for workstream ${s.id} "${s.title}" in an AI organisation. The director gave you:\nObjective: ${s.objective}\nAcceptance criteria for the workstream:\n${s.acceptance.map((a) => `- ${a}`).join('\n')}\nBrief: ${s.brief}\n${others ? `Other workstreams (do not overlap with them):\n${others}\n` : ''}\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\n${modeRules(run.mode, 'plan')}Break the workstream into at most ${limits.tickets} tickets. Each ticket has one owner role (researcher for reading, analysis and experiments that answer questions; engineer for building, changing and measuring code), a self-contained brief, acceptance criteria a reviewer from another model family can verify, the deliverable, the workspace files it will modify (tickets that modify the same file never run at the same time; leave it empty when nothing is modified), and deps: keys of tickets that must be accepted first. Prefer independent tickets that run in parallel; add deps only for real ordering. Inspect the workspace briefly if it helps you scope. Titles are for the user: plain words, at most 8, no file names, ids or jargon they did not use (good: "Measure the Task 3 GPU speed-up").\nReply with ONLY:\n\`\`\`json\n{"tickets":[{"key":"a","title":"short","role":"researcher|engineer","brief":"","acceptance":["checkable criterion"],"deliverable":"","files":[],"deps":[],"difficulty":"low|medium|high"}]}\n\`\`\``,
+      prompt: `[[ROLE:org-lead]]\nYou are the project lead for workstream ${s.id} "${s.title}" in an AI organisation. The director gave you:\nObjective: ${s.objective}\nAcceptance criteria for the workstream:\n${s.acceptance.map((a) => `- ${a}`).join('\n')}\nBrief: ${s.brief}\n${others ? `Other workstreams (do not overlap with them):\n${others}\n` : ''}\n${this.swarm.ctx(run)}\n\nYour team (role: accounts):\n${this.teamText(O.roster)}\n\n${modeRules(run.mode, 'plan')}Break the workstream into at most ${Math.min(limits.tickets, Math.max(1, this.capacity(run)))} tickets (that is how many agents can run at once right now: more would only queue). Each ticket has one owner role (researcher for reading, analysis and experiments that answer questions; engineer for building, changing and measuring code), a self-contained brief, acceptance criteria a reviewer from another model family can verify, the deliverable, the workspace files it will modify (tickets that modify the same file never run at the same time; leave it empty when nothing is modified), and deps: keys of tickets that must be accepted first. Divide the work so the tickets run at the same time without waiting on each other: each owns its own files and its own outputs, none edits what another produces, and none waits for another unless it truly needs that result (a ticket that needs a result builds the smallest version it needs itself rather than waiting). Prefer fewer, bigger tickets over chains of small ones. Inspect the workspace briefly if it helps you scope. Titles are for the user: plain words, at most 8, no file names, ids or jargon they did not use (good: "Measure the Task 3 GPU speed-up").\nReply with ONLY:\n\`\`\`json\n{"tickets":[{"key":"a","title":"short","role":"researcher|engineer","brief":"","acceptance":["checkable criterion"],"deliverable":"","files":[],"deps":[],"difficulty":"low|medium|high"}]}\n\`\`\``,
     });
     if (signal.aborted) return;
     const j = res.ok ? extractJson(res.text) : null;
@@ -807,6 +811,12 @@ export class Org {
       await this.schedule(run, s, tickets, limits.parallel);
       if (signal.aborted) return;
       const mine = [...O.tickets.values()].filter((t) => t.stream === s.id);
+      if (mine.length && mine.every((t) => t.status === 'accepted')) {
+        const summary = mine.map((t) => `${t.title}: ${clip(t.attempts?.at(-1)?.summary ?? '', 300)}`).join('\n');
+        this.msg(run, { from: s.id, to: 'director', kind: 'review', stream: s.id, text: `complete: every task accepted by its reviewer` });
+        this.setStream(run, s, { status: 'complete', summary: clip(summary, 4000) });
+        return;
+      }
       this.setStream(run, s, { status: 'review' });
       const canAdd = wave < limits.waves;
       const rv = await this.call(run, 'lead', {
@@ -878,6 +888,13 @@ export class Org {
       }
       await Promise.race(running.values());
     }
+  }
+
+  /** Agents this machine can take right now for one workstream: the machine-wide limit shared between the open workstreams. */
+  capacity(run) {
+    const cap = Number(this.settings.maxAgents) || Math.max(2, Math.min(availableParallelism(), Math.floor(totalmem() / 2 ** 31)));
+    const open = Math.max(1, run.org.streams.filter((x) => x.cycle === run.org.cycle && !['complete', 'partial', 'failed'].includes(x.status)).length);
+    return Math.max(1, Math.floor(cap / open));
   }
 
   /** Whether tickets get their own copy of the workspace (any folder, while git is installed; worktrees: false turns it off). */
@@ -1018,6 +1035,35 @@ export class Org {
   ledger(run) {
     const O = run.org;
     return O.streams.filter((s) => s.cycle === O.cycle).map((s) => `${s.id} ${s.title}: ${s.status}\n${[...O.tickets.values()].filter((t) => t.stream === s.id).map((t) => this.ticketLine(t)).join('\n')}`).join('\n\n') || '(no workstreams yet)';
+  }
+
+  /**
+   * The express lane: small, clear work goes straight to one worker and one reviewer from another model family.
+   * No planning rounds, no lead, no written report: the review is the sign-off. Three agents instead of seven.
+   */
+  async express(run, e) {
+    const O = run.org;
+    const signal = run.abort.signal;
+    const title = clip(e.title || 'Task', 80);
+    const s = { id: `S${++O.sseq}`, cycle: O.cycle, title, objective: clip(e.brief, 1500), kind: 'express', acceptance: list(e.acceptance).slice(0, 8).map((x) => clip(x, 400)), brief: clip(e.brief, 3000), status: 'active', summary: '', express: true };
+    O.streams.push(s);
+    this.setStream(run, s);
+    const [t] = this.makeTickets(run, s, [{ key: 'a', title, role: e.role === 'researcher' ? 'researcher' : 'engineer', brief: e.brief, acceptance: list(e.acceptance), deliverable: e.deliverable ?? '', files: list(e.files), deps: [], difficulty: 'low' }]);
+    this.chat(run, 'director', `Small enough to do directly: one ${t.role} on it, checked by a reviewer from another model family.`, { note: true });
+    this.status(run, 'working', title);
+    await this.schedule(run, s, [t], 1);
+    if (signal.aborted) return this.swarm.end(run, 'stopped');
+    const ok = t.status === 'accepted';
+    const last = t.attempts?.at(-1);
+    this.setStream(run, s, { status: ok ? 'complete' : 'failed', summary: clip(last?.summary ?? t.note ?? '', 4000) });
+    const verdict = ok ? 'met' : 'not_met';
+    const md = ok
+      ? `**Done:** ${clip(last?.summary ?? title, 3000)}${(last?.artifacts ?? []).length ? `\n\nFiles: ${last.artifacts.map((a) => `\`${a}\``).join(', ')}` : ''}`
+      : `**Not done:** ${clip(t.note || last?.summary || 'the work did not pass review', 3000)}\n\nSay what to change, or ask for the full team to take it on.`;
+    O.reports.push(md); run.report = md;
+    this.chat(run, 'director', md, { report: true, verdict, cycle: O.cycle, express: true });
+    this.status(run, 'done', null);
+    return this.swarm.end(run, ok ? 'done' : 'failed', ok ? null : 'the express task did not pass review');
   }
 
   async report(run, streams) {
