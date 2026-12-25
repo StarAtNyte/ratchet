@@ -38,7 +38,7 @@ test('ratchet run works on its own server and exits when the goal is done', { ti
   const env = { ...process.env, RATCHET_HOME: home }; const port = String(20000 + (process.pid % 20000));
   const go = (...a) => new Promise((ok) => { const p = spawn(process.execPath, [BIN, ...a, '--port', port], { cwd: ws, env, stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; }); p.on('close', (code) => ok({ code, out })); });
   try {
-    const bare = await go('--mock'); assert.equal(bare.code, 1); assert.match(bare.out, /not an interactive terminal/);
+    const bare = await go('cli', '--mock'); assert.equal(bare.code, 1); assert.match(bare.out, /not an interactive terminal/);
     const [r, team] = await Promise.all([go('run', '--mock', '--quick', 'speed up the parser'), go('team', 'reviewer', 'codex')]);
     assert.equal(r.code, 0, r.out); assert.match(r.out, /Lead\n/); assert.match(r.out, /Finished/);
     assert.equal(team.code, 0, team.out); assert.match(team.out, /Reviewer +codex/);
