@@ -142,6 +142,17 @@ class Gate {
 function whereOf(rec) { return rec?.where ?? 'local'; }
 
 /** Messages that only mean "go on": no need to ask the director what they want. */
+// everyday messages that need no thinking: they act at once instead of waiting on an agent
+const PAUSE = /^\s*(?:please\s+)?(pause|stop|halt|hold(?:\s+on)?|wait|freeze|hang on)\b(?:\s+(?:it|everything|all|the\s+(?:team|work|agents)|now|please|for\s+(?:a|an|\d+)\s*(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|h|m)?))*[\s.!]*$/i;
+const STATUS = /^\s*(?:(?:what'?s|whats)\s+the\s+)?(status|progress|update|where\s+are\s+we|how'?s\s+it\s+going|what'?s\s+happening|what\s+are\s+(?:they|you|the\s+agents)\s+doing)\b[\s?.!]*(?:now)?[\s?.!]*$/i;
+/** "pause for 10 minutes" -> 600000; "pause" -> 0 */
+export function pauseFor(text) {
+  const m = /for\s+(a|an|\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|hours?|h|m)?/i.exec(text);
+  if (!m) return 0;
+  const n = /^an?$/i.test(m[1]) ? 1 : Number(m[1]);
+  const u = (m[2] ?? 'min').toLowerCase();
+  return n * (u.startsWith('s') ? 1000 : u.startsWith('h') ? 3600000 : 60000);
+}
 const GO_ON = /^\s*(continue|go on|resume|keep going|carry on|go ahead|proceed|yes,? continue|ok,? continue)\b[\s.!]*$/i;
 
 /** The first sentence of an agent's words, without code or Markdown. */
@@ -497,11 +508,21 @@ export class Org {
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
     for (const c of run.org.chat) if (c.needs) c.answered = true; // anything you say answers the open questions
+    if (STATUS.test(text)) { this.chat(run, 'user', text); this.chat(run, 'director', this.quickStatus(run)); return { replied: true }; }
+    if (PAUSE.test(text)) {
+      this.chat(run, 'user', text);
+      if (run.status !== 'running') { this.chat(run, 'director', 'It is already paused. Say "continue" when you want the team back on it.'); return { replied: true }; }
+      const ms = pauseFor(text); const live = [...run.agents.values()].filter((a) => a.running).length;
+      this.chat(run, 'director', `Pausing now${live ? `: stopping ${live} agent${live > 1 ? 's' : ''}` : ''}. Accepted work stays${ms ? `; I will pick it up again in ${ms >= 3600000 ? `${+(ms / 3600000).toFixed(1)} h` : ms >= 60000 ? `${Math.round(ms / 60000)} min` : `${Math.round(ms / 1000)} s`}` : '; say "continue" to pick it up'}.`, { note: true });
+      this.halt(run);
+      if (ms) { clearTimeout(run.org.wake); run.org.wake = setTimeout(() => { if (run.status !== 'running') { this.chat(run, 'director', 'Picking it up again, as you asked.', { note: true }); this.carryOn(run, 'continue', 'continue'); } }, ms); run.org.wake.unref?.(); }
+      return { paused: true };
+    }
     if (run.status !== 'running') {
       // a paused or finished chat: a plain "continue" goes straight on; anything else the director reads first,
       // so a question is answered instead of restarting the work
       this.chat(run, 'user', text);
-      if (GO_ON.test(text)) return this.carryOn(run, text, 'continue');
+      if (GO_ON.test(text)) { clearTimeout(run.org.wake); return this.carryOn(run, text, 'continue'); }
       if (run.org.triaging) return { queued: true };
       run.org.triaging = true;
       this.triage(run, text).then((action) => { run.org.triaging = false; if (action !== 'answer') this.carryOn(run, text, action); })
@@ -516,13 +537,38 @@ export class Org {
     return { replied: true };
   }
 
+  /** Stop the team now and show it at once; if anything still hangs after 10 s, the chat is marked paused anyway. */
+  halt(run) {
+    this.status(run, 'stopping', 'Pausing…');
+    this.swarm.stop(run.id);
+    setTimeout(() => { if (run.status === 'running') { this.swarm.end(run, 'stopped', 'paused'); this.pause(run); } }, 10000).unref?.();
+  }
+
+  /** Where things stand, from what is already known: no agent needed, so it is instant. */
+  quickStatus(run) {
+    const O = run.org; const now = Date.now();
+    const ts = [...O.tickets.values()].filter((t) => t.cycle === O.cycle);
+    const acc = ts.filter((t) => t.status === 'accepted').length;
+    const live = [...run.agents.values()].filter((a) => a.running);
+    const tg = O.target;
+    const out = [];
+    out.push(run.status === 'running' ? `**${live.length} working**, ${acc} of ${ts.length} tasks accepted this cycle.` : `**${run.status === 'done' ? 'Finished' : 'Paused'}**, ${acc} of ${ts.length} tasks accepted.`);
+    if (tg && (tg.best || tg.start != null)) out.push(`${tg.metric}: ${tg.best?.value ?? tg.start}${tg.goal != null ? ` (target ${tg.goal})` : ''}.`);
+    const ms = O.ledger?.milestones ?? [];
+    if (ms.length) out.push(ms.map((m) => `- ${m.state === 'done' ? '✓' : m.state === 'blocked' ? '▲' : m.state === 'working' ? '…' : '·'} ${m.title}${m.detail ? `: ${m.detail}` : ''}`).join('\n'));
+    if (live.length) out.push(live.slice(0, 8).map((a) => `- **${this.agentName(run, a)}** (${whereOf(a) === 'local' ? 'this machine' : whereOf(a)}, ${Math.max(1, Math.round((now - (a.t0 ?? now)) / 60000))} min): ${firstSentence(a.said) || 'working, nothing said yet.'}${a.waitFrom && now - a.waitFrom > 5 * 60000 ? ` Waiting ${Math.round((now - a.waitFrom) / 60000)} min on an outside job.` : ''}`).join('\n') + (live.length > 8 ? `\n- and ${live.length - 8} more` : ''));
+    const stuck = ts.filter((t) => ['blocked', 'failed', 'rejected'].includes(t.status));
+    if (stuck.length) out.push(`Stuck: ${stuck.slice(0, 4).map((t) => `${t.title} (${t.status}${t.note ? `: ${clip(t.note, 120)}` : ''})`).join('; ')}.`);
+    return out.join('\n\n');
+  }
+
   /** The director reads a message to a chat that is not running: answer it, continue the unfinished work, or start new work. */
   async triage(run, text) {
     if (run.abort?.signal.aborted) run.abort = new AbortController();
     const n = ++run.org.chats;
     const can = this.resumable(run);
     const res = await this.call(run, 'director', {
-      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
+      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true, efforts: { claude: 'low', codex: 'low', antigravity: 'low', opencode: 'low', gemini: 'low' }, 
       prompt: `[[ROLE:org-triage]]\nYou are the director of an AI organisation. The team is not working right now (the chat is ${run.status}${can ? ', with unfinished work it can pick up' : ''}). The user just wrote to you.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nAnswer briefly, concretely and in plain words from the state above. Then choose what happens: "answer" if they only asked something or chatted (status, results, explanations); "continue" if they want the unfinished work to go on (as it stands, or with this as an extra instruction); "new_work" if they ask for something the current work does not cover.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","action":"answer|continue|new_work"}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
@@ -591,7 +637,7 @@ export class Org {
   async reply(run, text) {
     const n = ++run.org.chats;
     const res = await this.call(run, 'director', {
-      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true,
+      id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true, efforts: { claude: 'low', codex: 'low', antigravity: 'low', opencode: 'low', gemini: 'low' }, 
       prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nYou watch the team; the agents work on their own and cannot be asked directly, so answer for them: briefly, concretely and in plain words from the state above (what each line of work is doing, where it runs, what it measured, what is stuck). Do not start new work yourself. Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
@@ -726,7 +772,7 @@ export class Org {
     const O = run.org;
     this.status(run, 'planning', 'Reading your message');
     const res = await this.call(run, 'director', {
-      id: `desk${++O.cseq}`, title: 'Read your message', parent: null,
+      id: `desk${++O.cseq}`, title: 'Read your message', parent: null, priority: true, efforts: { claude: 'low', codex: 'low', antigravity: 'low', opencode: 'low', gemini: 'low' }, 
       prompt: `[[ROLE:org-desk]]\nYou are the director of an AI organisation in this workspace (${this.settings.dir}). Read the user's latest message and decide: is it conversation, or work for the team?\nConversation: greetings, small talk, reactions, questions about you or the team, questions you can answer yourself with at most a quick look at a file or two (what is this workspace, where do things stand, what does X mean, what should we do next). Answer it yourself, briefly and naturally.\nWork: anything that needs changes, experiments, research with deliverables, reviews or a plan. Do not start it and do not plan it here; hand it on.\nSmall work: a change or check one person can finish in one sitting, clear enough to need no planning (fix this bug, add this flag, rename this, explain or verify one thing with a command, write one short file). Hand small work on as an express task with a brief, checkable acceptance criteria and the files it changes; everything bigger or open-ended goes to the team.\n\nConversation so far:\n${O.chat.slice(-8).map((c) => `${c.from}: ${clip(c.text, 800)}`).join('\n')}\n\nReply with ONLY:\n\`\`\`json\n{"work":false,"reply":"your answer"}\n\`\`\`\nor, for small work:\n\`\`\`json\n{"work":true,"express":{"title":"plain words, at most 8","role":"engineer|researcher","brief":"self-contained instructions","acceptance":["checkable criterion"],"deliverable":"","files":[]}}\n\`\`\`\nor, for anything bigger:\n\`\`\`json\n{"work":true}\n\`\`\``,
     });
     if (run.abort.signal.aborted || !res.ok) return null;

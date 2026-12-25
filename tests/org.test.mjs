@@ -312,8 +312,8 @@ test('a question to a stopped chat is answered and does not restart the work', a
   org.swarm.stop(run.id);
   await until(() => run.status === 'stopped' && ![...run.org.tickets.values()].some((t) => ['working', 'review', 'rework'].includes(t.status)));
   const n = run.org.chat.length;
-  assert.deepEqual(org.say(run.id, 'whats the status?'), { triage: true });
-  await until(() => run.org.chat.length >= n + 2 && !run.org.triaging);
+  assert.deepEqual(org.say(run.id, 'whats the status?'), { replied: true }, 'a status question is answered at once, without an agent');
+  assert.equal(run.org.chat.length, n + 2);
   assert.equal(run.status, 'stopped', 'still stopped');
   assert.match(run.org.chat.at(-1).text, /accepted/);
   assert.ok(org.resumable(run), 'the work is still there to continue');
@@ -400,5 +400,26 @@ test('small, clear work takes the express lane: one worker and a cross-family re
   assert.equal(tickets.length, 1);
   for (const a of tickets[0].attempts) if (a.review) assert.notEqual(a.review.harness, a.harness, 'still reviewed by another model family');
   assert.ok(run.org.chat.some((c) => c.report && c.express));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('everyday messages act at once: status is answered from what is known, pause stops now and resumes when asked', async () => {
+  const { org, dir } = setup();
+  org.saveRoster({ roles: { director: { accounts: ['claude-1'] }, reviewer: { accounts: ['codex-1', 'antigravity-1'] } }, limits: { workstreams: 2, tickets: 3, rework: 1, waves: 1, cycles: 1, parallel: 3 } });
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  await until(() => run.org.tickets.size > 0 && [...run.agents.values()].some((a) => a.running));
+  const before = run.org.chat.length; const agents = run.agents.size;
+  org.say(run.id, 'status');
+  assert.equal(run.org.chat.length, before + 2, 'the status reply is there at once');
+  assert.match(run.org.chat.at(-1).text, /working|accepted/);
+  assert.equal(run.agents.size, agents, 'no agent was started to answer');
+  const t0 = Date.now();
+  org.say(run.id, 'pause for 2 seconds');
+  await until(() => run.status !== 'running', 15000);
+  assert.ok(Date.now() - t0 < 12000, 'paused within seconds');
+  assert.match(run.org.chat.find((c) => /^Pausing now/.test(c.text))?.text ?? '', /2 s/);
+  await until(() => run.status === 'running', 20000);
+  org.say(run.id, 'stop');
+  await until(() => run.status !== 'running', 15000);
   rmSync(dir, { recursive: true, force: true });
 });
