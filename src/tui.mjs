@@ -40,13 +40,13 @@ export function rows(s, n) {
 const COMMANDS = [
   ['status', '', 'where it stands: tasks, agents, spend'],
   ['pause', '[minutes]', 'pause the team now, optionally for a while'],
+  ['resume', '', 'earlier chats, in any folder: pick one to open and continue'],
   ['continue', '', 'pick the open chat up again'],
   ['agents', '', 'every running agent: where, how long, what it last said'],
   ['agent', '[id]', 'pick a working agent and open its log (or ↓ from the input)'],
   ['log', '<agent|task>', 'open one agent\'s full log'],
   ['tasks', '', 'every task and its state'],
-  ['chats', '', 'chats in this folder'],
-  ['open', '<n>', 'open a chat from /chats'],
+  ['btw', '<question>', 'ask the lead something on the side, without changing the work'],
   ['new', '<goal>', 'start another chat'],
   ['commit', '[push]', 'commit the workspace in your name'],
   ['push', '', 'push it to its remote'],
@@ -255,7 +255,7 @@ export async function tui({ cl, started, mock }) {
     ];
   }
   /** Ask to choose from a list; resolves to the item, or null on Esc. */
-  const choose = (title, items, note = '') => new Promise((ok) => { buf = ''; pos = 0; focus = 'input'; picker = { title, items, note, sel: Math.max(0, items.findIndex((x) => x.current)), ok }; draw(); });
+  const choose = (title, items, note = '', filter = '') => new Promise((ok) => { buf = filter; pos = filter.length; focus = 'input'; picker = { title, items, note, sel: Math.max(0, items.findIndex((x) => x.current)), ok }; draw(); });
   /** Ask for a line of text (hidden for a key); resolves to the text, or null on Esc. */
   const prompt = (label, { secret = false, hint } = {}) => new Promise((ok) => { buf = ''; pos = 0; ask = { label, secret, hint, ok }; draw(); });
   const settle = (v) => { if (picker) { const p0 = picker; picker = null; buf = ''; pos = 0; p0.ok(v); } else if (ask) { const a0 = ask; ask = null; buf = ''; pos = 0; a0.ok(v); } draw(); };
@@ -305,6 +305,32 @@ export async function tui({ cl, started, mock }) {
     say(`Added ${r.id}${model ? `, running ${model}` : ''}.`, k.green);
     const go = await choose('Put it to work?', [{ label: 'Yes, choose its role', value: true }, { label: 'Not now', value: false }]);
     if (go?.value) await setupTeam();
+  }
+
+  /** Earlier chats in every folder, most recent first; the picked one opens (switching folder if it must) and can carry on. */
+  async function resumePick(q = '') {
+    const { workspaces } = await cl.call('GET', '/api/workspaces');
+    const here = st.settings?.dir;
+    const items = workspaces.flatMap((w) => w.chats.map((c) => {
+      const r = st.runs.get(c.id); const status = w.dir === here && r ? (r.status === 'running' ? 'working' : openNeeds(r) ? 'needs you' : r.status) : '';
+      return { label: one(c.title || String(c.task ?? '').split('\n')[0] || c.id, 58), detail: `${w.dir === here ? 'this folder' : w.dir.replace(homedir(), '~')} · ${ago(c.t)} ago${status ? ` · ${status}` : ''}`, value: { id: c.id, dir: w.dir }, t: c.t ?? 0 };
+    })).sort((x, y) => y.t - x.t);
+    if (!items.length) return say('No earlier chats yet. Type a goal to start one.');
+    const pick = await choose('Resume a chat', items, `${items.length} chat${items.length > 1 ? 's' : ''} · type to filter`, q);
+    if (!pick) return;
+    const { id, dir } = pick.value;
+    if (dir !== st.settings?.dir) {
+      log(`\n${k.faint('/')}${k.text(`dir ${dir.replace(homedir(), '~')}`)}`);
+      await pass(`dir "${dir}"`);
+      for (let i = 0; i < 40 && !st.runs.get(id); i++) await new Promise((r) => setTimeout(r, 100));
+    }
+    const r = st.runs.get(id); if (!r) throw new Error('That chat could not be loaded.');
+    open(id, 10);
+    const unfinished = [...r.tickets.values()].some((t) => !['accepted', 'rejected', 'dropped', 'failed'].includes(t.status));
+    if (r.status !== 'running' && (unfinished || openNeeds(r))) {
+      const go = await choose('Carry on with it?', [{ label: 'Continue now', detail: 'the team picks up where it stopped', value: true }, { label: 'Just look', detail: 'leave it paused; say "continue" later', value: false }]);
+      if (go?.value) { log(`\n${k.amber('›')} ${k.text('continue')}`); await tell('continue'); }
+    }
   }
 
   async function setup() {
@@ -430,7 +456,6 @@ export async function tui({ cl, started, mock }) {
       case 'help': case '?': return log(['', head('◆', 'Commands', '', k.green), ...COMMANDS.map(([n, ar, d]) => `  ${k.amber(`/${n}`)}${ar ? ` ${k.faint(ar)}` : ''}${' '.repeat(Math.max(1, 26 - n.length - (ar ? ar.length + 1 : 0)))}${k.mute(d)}`), '', head('◇', 'Keys', '', k.mute),
         ...[['Enter', 'send'], ['Shift+Enter, Alt+Enter, \\ then Enter', 'new line'], ['↑ ↓', 'history (or move inside a long message)'], ['Tab', 'complete a command'], ['PgUp PgDn, mouse wheel', 'scroll; End jumps back'], ['Shift+drag', 'select text to copy'], ['Ctrl+T', 'show or hide the live team'], ['Ctrl+L', 'redraw'], ['!<command>', 'run a shell command in the workspace'], ['Ctrl+C twice', 'leave; work goes on in the background']].map(([kk, d]) => `  ${k.text(kk.padEnd(36))} ${k.mute(d)}`)].join('\n'));
       case 'new': if (!a.length) { cur = null; return say('Type the goal of the new chat.'); } return begin(a);
-      case 'chats': { const l = st.chats(); return log(l.length ? ['', head('◆', 'Chats', (st.settings.dir ?? '').replace(homedir(), '~'), k.green), ...l.map((r, i) => `  ${k.faint(String(i + 1).padStart(2, '0'))}  ${r.status === 'running' ? (r.approval ? k.amber('●') : k.green('●')) : openNeeds(r) ? k.amber('▲') : k.faint('○')} ${k.text(one(title(r), 60).padEnd(62))} ${(r.status === 'running' ? (r.approval ? k.amber : k.green) : k.mute)(r.approval ? 'waiting' : openNeeds(r) ? 'needs you' : r.status)}${r.id === cur ? k.amber('  ‹') : ''}`), k.faint('  /open <n> to open one')].join('\n') : '  No chats in this folder yet.'); }
       case 'open': { const r = st.chats()[Number(a[0]) - 1] ?? st.chats().find((x) => x.id === a[0]); if (!r) throw new Error('usage: /open <number from /chats>'); return open(r.id, 10); }
       case 'status': case 'tasks': {
         const r = need(); const ts = [...r.tickets.values()]; const done = ts.filter((t) => t.status === 'accepted').length; const n = bodyW() - 2;
@@ -491,7 +516,9 @@ export async function tui({ cl, started, mock }) {
       case 'details': details = !details; return flash(details ? 'Live team shown' : 'Live team hidden');
       case 'watch': watch = !watch; return say(watch ? 'Showing every agent’s steps. /watch turns it off.' : 'Agent steps hidden.');
       case 'pause': return tell(a.length ? `pause for ${a.join(' ')}${/^\d+$/.test(a[0]) && a.length === 1 ? ' minutes' : ''}` : 'pause');
-      case 'continue': case 'resume': return tell('continue');
+      case 'continue': return tell('continue');
+      case 'resume': case 'chats': return resumePick(a.join(' '));
+      case 'btw': { const r = need(); if (!a.length) throw new Error('usage: /btw <question>  (answered on the side; the team carries on unchanged)'); const qq = a.join(' '); log(`\n${k.faint('btw')} ${k.text(qq)}`); return void await cl.call('POST', '/api/org/say', { runId: r.id, text: qq, aside: true }); }
       case 'stop': return void await cl.call('POST', '/api/org/stop', { runId: need().id });
       case 'yes': case 'approve': { const r = need(); if (!r.approval) throw new Error('Nothing is waiting for approval.'); return void await cl.call('POST', '/api/org/approve', { runId: r.id, ok: true }); }
       case 'no': { const r = need(); if (!r.approval) throw new Error('Nothing is waiting for approval.'); if (!a.length) throw new Error('Say what to change: /no <why>'); return void await cl.call('POST', '/api/org/approve', { runId: r.id, ok: false, note: a.join(' ') }); }

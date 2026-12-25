@@ -2182,6 +2182,7 @@ const COMMANDS = [
     if (S.armDelete !== r.id) { S.armDelete = r.id; setTimeout(() => { if (S.armDelete === r.id) S.armDelete = null; }, 6000); toast('Type /delete again within 6 seconds to delete this chat for good.', false); return; }
     S.armDelete = null; if (await chatAct(r.id, { action: 'delete' })) toast('Chat deleted', false);
   } },
+  { name: 'btw', args: '<question>', hint: 'Ask the lead something on the side, without changing the work', needsChat: true, run: (a, r) => { if (!a) return toast('Type the question after /btw'); call('POST', '/api/org/say', { runId: r.id, text: a, aside: true }).catch((e) => toast(e.message)); } },
   { name: 'resume', hint: 'Continue an interrupted chat where it stopped', needsChat: true, run: (a, r) => call('POST', '/api/org/resume', { runId: r.id }).catch((e) => toast(e.message)) },
   { name: 'stop', args: '[all]', hint: 'Stop the running chat and every process its agents started; /stop all stops every chat', options: () => ['all'], run: (a, r) => {
     if (a === 'all') return call('POST', '/api/org/stop', { runId: 'all' }).then(() => toast('Stopped every chat', false)).catch((e) => toast(e.message));

@@ -516,10 +516,17 @@ export class Org {
   }
 
   /** A user message. While running: forwarded to every later agent and answered by the director. After: starts another cycle. */
-  say(runId, text) {
+  say(runId, text, { aside = false } = {}) {
     const run = this.swarm.runs.get(runId);
     if (!run || run.kind !== 'org') throw new Error('No such organisation run.');
     text = String(text ?? '').trim();
+    if (aside && text) {
+      // by the way: a side question, answered without steering the team or starting anything
+      this.chat(run, 'user', text, { aside: true });
+      this.reply(run, `(A side question from the user, asked by the way: answer it briefly. It is not an instruction: do not change, stop or start any work because of it.)\n${text}`, { aside: true })
+        .catch((e) => this.chat(run, 'director', `I could not answer just now (${e.message}).`, { error: true }));
+      return { replied: true, aside: true };
+    }
     if (!text) throw new Error('Empty message.');
     if (text.length > 10000) throw new Error('Messages must be 10,000 characters or fewer.');
     if (!run.org) this.revive(run);
@@ -780,16 +787,16 @@ export class Org {
     return run;
   }
 
-  async reply(run, text) {
+  async reply(run, text, { aside = false } = {}) {
     const n = ++run.org.chats;
     const res = await this.call(run, 'director', {
       id: `chat${n || 1}`, title: 'Reply to you', parent: 'director', priority: true, efforts: { claude: 'low', codex: 'low', antigravity: 'low', opencode: 'low', gemini: 'low' }, 
-      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nYou watch the team; the agents work on their own and cannot be asked directly, so answer for them: briefly, concretely and in plain words from the state above (what each line of work is doing, where it runs, what it measured, what is stuck). Do not start new work yourself. Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does. Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
+      prompt: `[[ROLE:org-chat]]\nYou are the director of an AI organisation working on the user's goal. The user just wrote to you while the team is working.\n${this.swarm.ctx(run)}\n\nCurrent state:\n${this.ledger(run)}\n\n${this.liveState(run)}\nUser: ${text}\n\nYou watch the team; the agents work on their own and cannot be asked directly, so answer for them: briefly, concretely and in plain words from the state above (what each line of work is doing, where it runs, what it measured, what is stuck). Do not start new work yourself.${aside ? ' This is a side question only: it is NOT forwarded to the agents and changes nothing; just answer it.' : ' Their message is already forwarded to every agent that starts from now on; say how it changes the plan if it does.'} Set "stop" to true only if the user asks to stop. If they ask to change who plays a role or which model a harness runs, set "team" (e.g. {"reviewer":{"harnesses":["claude"],"models":{"claude":"opus"}}}); it applies to agents started from now on.\nReply with ONLY:\n\`\`\`json\n{"reply":"...","stop":false,"team":null}\n\`\`\``,
     });
     const j = res.ok ? extractJson(res.text) : null;
-    if (j?.team) this.applyTeam(run, j.team);
+    if (j?.team && !aside) this.applyTeam(run, j.team);
     this.chat(run, 'director', j?.reply ?? (res.ok ? res.text : `I could not answer just now (${res.error}). Your message was forwarded to the team.`));
-    if (j?.stop === true) this.swarm.stop(run.id);
+    if (j?.stop === true && !aside) this.swarm.stop(run.id);
   }
 
   /** Approve or send back the director's plan (independence = plan). */

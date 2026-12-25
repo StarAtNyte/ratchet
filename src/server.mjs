@@ -420,7 +420,7 @@ export async function startServer({ dir, port, mock, open, stableToken = false }
           return json(res, 200, { runId: run.id });
         }
         const runId = String(j.runId ?? '');
-        if (op === '/api/org/say') return json(res, 200, org.say(runId, j.text));
+        if (op === '/api/org/say') return json(res, 200, org.say(runId, j.text, { aside: j.aside === true }));
         if (op === '/api/org/approve') { org.approve(runId, { ok: !!j.ok, note: String(j.note ?? '').slice(0, 10000) }); return void res.writeHead(204).end(); }
         if (op === '/api/org/ticket') { org.override(runId, String(j.ticket ?? ''), String(j.action ?? ''), String(j.note ?? '').slice(0, 4000)); return void res.writeHead(204).end(); }
         if (op === '/api/org/stop') { swarm.stop(runId); return void res.writeHead(204).end(); }

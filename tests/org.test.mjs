@@ -568,3 +568,16 @@ test('a blocked task is not left stuck: an unblock task fixes what it is missing
   await until(() => run.status !== 'running', 20000);
 });
 const TERM = (t) => ['accepted', 'rejected', 'dropped', 'failed', 'blocked'].includes(t.status);
+
+test('/btw: a side question is answered without reaching the agents or changing the work', async () => {
+  const { org } = setup();
+  const run = org.start({ goal: 'make softmax faster', mode: 'research' });
+  await until(() => [...run.agents.values()].some((a) => a.running));
+  const before = run.followups.length; const n = run.org.chat.length;
+  assert.deepEqual(org.say(run.id, 'which model is the lead on?', { aside: true }), { replied: true, aside: true });
+  assert.equal(run.followups.length, before, 'not forwarded to the agents');
+  await until(() => run.org.chat.length >= n + 2, 30000);
+  assert.equal(run.status, 'running');
+  org.swarm.stop(run.id);
+  await until(() => run.status !== 'running', 20000);
+});
