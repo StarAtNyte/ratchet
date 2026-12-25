@@ -1,5 +1,4 @@
-/* Ratchet · Crisp Dark Studio (Linear / Raycast inspired)
- * Cool obsidian surfaces, IBM Plex Sans + JetBrains Mono, WCAG AA contrast,
+/* Ratchet · warm dark: cream on near-black, green for the lead, amber for what needs you, IBM Plex Sans + JetBrains Mono, WCAG AA contrast,
  * semantic color reserved strictly for state. */
 
 @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-display: swap; src: url("/fonts/plex-sans-400.woff2") format("woff2"); }
@@ -9,35 +8,35 @@
 
 :root {
   color-scheme: dark;
-  --bg: #0b0c0f;
-  --panel: #111318;
-  --raised: #171a21;
-  --hover: #1d212b;
-  --press: #252a37;
-  --line: rgb(255 255 255 / 0.07);
-  --line-2: rgb(255 255 255 / 0.12);
+  --bg: #12100d;
+  --panel: #181512;
+  --raised: #1f1b16;
+  --hover: #28231d;
+  --press: #322b23;
+  --line: rgb(255 236 210 / 0.07);
+  --line-2: rgb(255 236 210 / 0.12);
 
-  --text: #eaecef;
-  --text-2: #a9b1c1;
-  --text-3: #838c9e; /* ≥5.1:1 on --raised, ≥5.5:1 on --panel */
+  --text: #ede6d9;
+  --text-2: #bdb3a3;
+  --text-3: #958a7a; /* ≥5.1:1 on --raised, ≥5.5:1 on --panel */
 
-  --accent: #7da4ff;
-  --accent-bg: rgb(125 164 255 / 0.14);
-  --ok: #4ec992;
-  --ok-bg: rgb(78 201 146 / 0.12);
-  --warn: #e0a756;
-  --warn-bg: rgb(224 167 86 / 0.12);
-  --bad: #eb787f;
-  --bad-bg: rgb(235 120 127 / 0.12);
-  --live: #7da4ff;
-  --wait: #838c9e;
+  --accent: #6cc48c;
+  --accent-bg: rgb(108 196 140 / 0.13);
+  --ok: #6cc48c;
+  --ok-bg: rgb(108 196 140 / 0.12);
+  --warn: #e2964e;
+  --warn-bg: rgb(226 150 78 / 0.12);
+  --bad: #e8786c;
+  --bad-bg: rgb(232 120 108 / 0.12);
+  --live: #6cc48c;
+  --wait: #958a7a;
 
   --harness-claude: #d89174;
   --harness-codex: #5cc2b2;
   --harness-antigravity: #9f8ef0;
   --harness-other: #838c9e;
-  --role-director: #e0a756;
-  --role-lead: #7da4ff;
+  --role-director: #e2964e;
+  --role-lead: #6cc48c;
   --role-researcher: #5cc2b2;
   --role-engineer: #d89174;
   --role-reviewer: #9f8ef0;
@@ -1094,3 +1093,13 @@ body.resizing .thread { pointer-events: none; }
 .epform .epck input { flex: none; width: auto; }
 .epform p { margin: 0; font-size: 12.5px; }
 .eperr { color: var(--bad); } .epok { color: var(--ok); }
+
+/* the mark: a pixel ratchet wheel, amber; it turns while the team works */
+.mark { width: 14px; height: 14px; fill: var(--warn); flex: none; display: block; }
+body.busy .brand .mark { animation: spin 2.4s steps(8) infinite; }
+.mark.big { width: 44px; height: 44px; margin-bottom: 14px; filter: drop-shadow(0 6px 18px rgb(226 150 78 / 0.25)); }
+.hero h1 { font-family: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif; font-weight: 400; font-size: 40px; letter-spacing: -0.015em; line-height: 1.1; }
+.hero .tagline { margin-top: 6px; font: 11.5px/1.6 var(--mono); letter-spacing: 0.22em; color: var(--text-3); }
+.hero .tagline b { color: var(--text-2); font-weight: 500; }
+.send { background: var(--accent); color: #0f1a13; }
+@media (max-width: 700px) { .hero h1 { font-size: 30px; } }
