@@ -539,7 +539,7 @@ export class Swarm {
   end(run, status, note) {
     if (run.status !== 'running') return;
     // Ratchet itself going down is not you stopping the chat: it stays interrupted, and the next start resumes it
-    if (this.shuttingDown && status === 'stopped') { status = 'interrupted'; note = 'Ratchet stopped mid-run; it resumes when Ratchet starts again'; }
+    if (this.shuttingDown && status === 'stopped') { status = 'interrupted'; note = 'Ratchet stopped mid-run; when Ratchet starts again it asks before carrying on'; }
     run.status = status;
     this.emit({ kind: 'run.end', runId: run.id, status, note: note ?? null });
   }
