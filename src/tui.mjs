@@ -111,6 +111,52 @@ function welcome({ dir, on, roster, mock, started, chats, live }) {
 }
 const caps2 = (s) => s.toUpperCase().split('').join(' ');
 
+/**
+ * A step, said plainly: Claude's tool calls ("Read x", "Edit x") stay; shell commands read as what they do, from the
+ * main command of the line (cd, export, VAR= and echo set-up dropped). Returns { icon, text, raw }.
+ */
+export function human(x) {
+  const short = (p) => String(p ?? '').replace(/^["']|["']$/g, '').replace(/^.*\/(\.ratchet\/(?:worktrees|runs)\/[^/]+\/)/, '').split('/').slice(-2).join('/');
+  const tool = /^(Read|Edit|Write|MultiEdit|Grep|Glob|Search|WebFetch|WebSearch|Task|TodoWrite|NotebookEdit|LS)\b:?\s*(.*)$/s.exec(x);
+  if (tool) {
+    const [, t, rest] = tool;
+    const icon = { Read: k.blue('◇'), Edit: k.amber('✎'), MultiEdit: k.amber('✎'), Write: k.amber('✎'), NotebookEdit: k.amber('✎'), Grep: k.blue('⌕'), Glob: k.blue('⌕'), Search: k.blue('⌕'), LS: k.blue('⌕'), WebFetch: k.teal('↗'), WebSearch: k.teal('↗'), Task: k.teal('⇉'), TodoWrite: k.faint('☐') }[t];
+    const what = t === 'Read' || t === 'Edit' || t === 'Write' || t === 'MultiEdit' ? `${t === 'Read' ? 'Read' : t === 'Write' ? 'Wrote' : 'Edited'} ${short(rest.split(/\s/)[0])}` : t === 'TodoWrite' ? 'Updated its to-do list' : t === 'Task' ? `Asked a helper: ${rest}` : `${t === 'WebFetch' ? 'Opened' : t === 'WebSearch' ? 'Searched the web for' : 'Searched'} ${rest}`;
+    return { icon, text: one(what, 70), raw: '' };
+  }
+  const cmd = x.replace(/<<'?(\w+)'?[\s\S]*?\n\1\b/g, '<<…');
+  const parts = cmd.split(/\s*(?:&&|\|\||;|\n)\s*/).map((p) => p.trim()).filter(Boolean)
+    .filter((p) => !/^(cd|export|set|echo|printf|true|:|source|\.)\b|^\w+=\S*$/.test(p));
+  const bare = (p) => { let q = p.replace(/^[({\s]+|[)}\s]+$/g, ''); for (let i = 0; i < 4; i++) q = q.replace(/^(?:time|nice(?:\s+-n\s*-?\d+)?|timeout\s+\S+|env(?:\s+\w+=\S+)+|stdbuf\s+\S+|\w+=\S+|sudo)\s+/, ''); return q; };
+  // the step that matters most on the line: tests, then builds, runs, edits, reads, searches, the rest
+  const rank = (p) => { const q = bare(p); const c = q.split(/\s+/)[0]?.split('/').pop() ?? ''; return /\btest\b|pytest/.test(q) ? 7 : /^(make|cmake|ninja|clang\+\+|clang|gcc|g\+\+|nvcc|rustc)$/.test(c) || /^\S+\s+(build|compile)\b/.test(q) ? 6 : /^(python3?|node|bun|deno|cargo|go|npm|pnpm|yarn|blood|uv|bash|sh|ollama|curl|wget|gh)$/.test(c) ? 5 : /^(nvidia-smi|git)$/.test(c) ? 4 : /\bsed\s+-i\b|apply_patch|tee\s|>\s*\S/.test(q) ? 4 : /^(cat|sed|head|tail|diff|less|bat|nl)$/.test(c) ? 3 : /^(grep|rg|ag)$/.test(c) ? 2 : /^(ls|find|tree|du|wc|stat|which)$/.test(c) ? 1 : 0; };
+  const best = parts.reduce((m, p) => (rank(p) > rank(m) ? p : m), parts[0] ?? cmd);
+  const main = bare(best); const w = main.split(/\s+/); const c0 = w[0]?.split('/').pop() ?? '';
+  const files = (s) => [...new Set((s.match(/[\w.~/-]+\.(?:py|ipynb|md|json|jsonl|txt|log|sh|js|mjs|ts|rs|go|c|cc|cu|cuh|cpp|h|hpp|blood|ptx|toml|yaml|yml|csv|lock|cfg)\b/g) ?? []).map(short))];
+  const raw = one(cmd.replace(/\s+/g, ' '), 200);
+  const all = files(cmd);
+  const list = (fs) => `${fs.slice(0, 3).join(', ')}${fs.length > 3 ? ` +${fs.length - 3}` : ''}`;
+  if (/^(cat|sed|head|tail|less|more|bat|nl|wc|xxd|od|diff|cmp)$/.test(c0) && !/\bsed\s+-i\b/.test(main) && !/>\s*\S/.test(main)) return { icon: k.blue('◇'), text: all.length ? `Read ${list(all)}` : c0 === 'diff' ? 'Compared files' : 'Read a file', raw };
+  if (/^(grep|rg|ag|ack)$/.test(c0)) { const pat = /(?:-\S+\s+)*['"]([^'"]+)['"]/.exec(main.slice(c0.length))?.[1] ?? w.find((t, i) => i && !t.startsWith('-')) ?? ''; return { icon: k.blue('⌕'), text: `Searched for "${one(pat, 30)}"${all.length ? ` in ${list(all)}` : ''}`, raw }; }
+  if (/^(ls|find|tree|du|stat|file|pwd|which|type)$/.test(c0)) return { icon: k.blue('⌕'), text: c0 === 'which' || c0 === 'type' ? 'Checked which tools are installed' : 'Looked around the files', raw };
+  if (/^(pytest|cargo|go|npm|pnpm|yarn|node|deno|bun|make|cmake|ninja|clang\+\+|clang|gcc|g\+\+|nvcc|rustc|blood|uv|pip|python3?|bash|sh|zsh)$/.test(c0) || /\.venv\/bin\/python/.test(main)) {
+    const sub = w[1] ?? '';
+    if (/\btest\b|pytest|--test\b/.test(main)) return { icon: k.green('▶'), text: 'Ran the tests', raw };
+    if (/^(build|compile)$/.test(sub) || /^(make|cmake|ninja|clang\+\+|clang|gcc|g\+\+|nvcc|rustc)$/.test(c0)) return { icon: k.amber('⚙'), text: `Built ${all.find((f) => /\.(cu|c|cc|cpp|rs|blood)$/.test(f)) ?? (/--release/.test(main) ? 'a release build' : 'the code')}`, raw };
+    if (/^(pip|uv)$/.test(c0) && /install|add|sync/.test(main)) return { icon: k.amber('⚙'), text: 'Installed packages', raw };
+    if (/^(python3?|node|bun|deno|bash|sh)$/.test(c0) && / - <<|-c ["']|<<…/.test(main)) return { icon: k.green('▶'), text: 'Ran a short script', raw };
+    return { icon: k.green('▶'), text: `Ran ${all[0] ?? w.slice(0, 2).join(' ')}`, raw };
+  }
+  if (/^(nvidia-smi|nvtop|rocm-smi)$/.test(c0)) return { icon: k.teal('◈'), text: 'Checked the GPU', raw };
+  if (/^(ps|top|htop|uptime|free|nproc|lscpu|pgrep)$/.test(c0)) return { icon: k.teal('◈'), text: 'Checked the machine', raw };
+  if (c0 === 'git') return { icon: k.teal('⎇'), text: `git ${w[1] ?? ''}`.trim(), raw };
+  if (/^(cp|mv|rm|mkdir|ln|touch|chmod|tar|unzip)$/.test(c0)) return { icon: k.amber('✎'), text: { cp: 'Copied', mv: 'Moved', rm: 'Removed', mkdir: 'Made a folder', ln: 'Linked', touch: 'Created', chmod: 'Made executable', tar: 'Packed/unpacked', unzip: 'Unpacked' }[c0] + (all.length ? ` ${list(all)}` : ''), raw };
+  if (/^(curl|wget|gh|ollama)$/.test(c0)) return { icon: k.teal('↗'), text: c0 === 'ollama' ? `ollama ${w[1] ?? ''}`.trim() : `Fetched ${one(w.find((t) => /^https?:/.test(t)) ?? '', 50) || 'from the web'}`, raw };
+  if (/^sleep$/.test(c0)) return { icon: k.faint('◷'), text: 'Waited', raw };
+  if (/apply_patch|\bsed\s+-i\b|tee\s|>\s*\S/.test(cmd)) return { icon: k.amber('✎'), text: `Edited ${list(all) || 'files'}`, raw };
+  return { icon: k.faint('▸'), text: one(main, 60), raw: main.length > 60 ? raw : '' };
+}
+
 export async function tui({ cl, started, mock }) {
   const st = new State(); const ac = new AbortController();
   let cur = null; let watch = false; let passing = 0; let greeted = false; let leaving = false; let details = true;
@@ -356,23 +402,56 @@ export async function tui({ cl, started, mock }) {
     const W = out.columns || 100; const H = out.rows || 30;
     const r = cur && st.runs.get(cur); const a = r && (r.agents.get(view) ?? r.agents.get(`${view}~`));
     if (!a) { view = null; return frame(); }
-    const head1 = spread(` ${a.live ? k.green(SPIN[tick0 % SPIN.length]) : a.ok === false ? k.red('✗') : k.green('✓')} ${k.b(k.text(`${cap(a.role ?? 'agent')} ${a.id.replace(/~$/, '')}`))}  ${k.mute(one(plainLine(a.title), W - 50))}`, k.faint(`${a.account ?? 'queued'}${a.model ? ` · ${a.model}` : ''} · ${ago(a.t)} `), W);
-    const n = W - 12;
-    const lines = (a.trail ?? []).flatMap((l) => {
-      const tm = k.faint(new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-      const txt = String(l.x).replace(/\x1b\[[0-9;]*m/g, '');
-      if (l.k === 'tool') return [` ${tm}  ${k.faint('▸')} ${k.mute(one(txt.replace(/\s+/g, ' '), n))}`];
+    const trail = a.trail ?? [];
+    const n = Math.max(30, W - 14);
+
+    // the latest plan, as a progress card instead of raw text in the stream
+    const planText = [...trail].reverse().find((l) => l.k === 'text' && /^\s*plan:/i.test(l.x))?.x ?? '';
+    const plan = planText.split('\n').map((l) => /^\s*[-*]\s*\[( |x|X)\]\s*(.+)$/.exec(l)).filter(Boolean).map((m) => ({ done: m[1] !== ' ', text: m[2].trim() }));
+    const nextI = plan.findIndex((p) => !p.done);
+
+    // header: who, on what, where, how long
+    const state = a.live ? k.green(`${SPIN[tick0 % SPIN.length]} working`) : a.ok === false ? k.red('✗ ended') : k.green('✓ finished');
+    const top = [
+      spread(` ${k.b(k.text(`${cap(a.role ?? 'agent')}`))} ${k.faint(a.id.replace(/~$/, ''))}  ${state}`, k.faint(`${a.account ?? 'queued'}${a.model ? ` · ${a.model}` : ''} · ${ago(a.t)} `), W),
+      ` ${k.text(one(plainLine(a.title).replace(/^T\d+\s+/, ''), W - 4))}`,
+    ];
+    const card = plan.length ? [
+      '',
+      ` ${k.amber('Plan')} ${k.faint(`${plan.filter((p) => p.done).length}/${plan.length}`)}  ${k.green('━'.repeat(Math.round((plan.filter((p) => p.done).length / plan.length) * 20)))}${k.faint('━'.repeat(20 - Math.round((plan.filter((p) => p.done).length / plan.length) * 20)))}`,
+      ...plan.map((p, i) => `   ${p.done ? k.green('✓') : i === nextI ? k.amber('▸') : k.faint('○')} ${(p.done ? k.mute : i === nextI ? k.text : k.faint)(one(p.text, W - 8))}`),
+    ] : [];
+
+    // the stream: what it said stands out; each step reads as what it did, the raw command short and faint
+    const lines = []; let lastMin = '';
+    for (const l of trail) {
+      if (l.k === 'text' && /^\s*plan:/i.test(l.x)) continue;
+      const tm = new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const gut = tm !== lastMin ? k.faint(tm.padStart(8)) : ' '.repeat(8); lastMin = tm;
+      const txt = String(l.x).replace(/\x1b\[[0-9;]*m/g, '').trim();
+      if (l.k === 'tool') {
+        const h = human(txt);
+        const raw = h.raw ? `  ${k.faint(one(h.raw, Math.max(0, n - width(h.text) - 6)))}` : '';
+        lines.push(` ${gut}  ${h.icon} ${k.mute(h.text)}${raw}`);
+        continue;
+      }
       const paint = l.k === 'err' ? k.red : k.text;
-      return ['', ...txt.split('\n').flatMap((ln) => rows(paint(ln), n)).map((x, i) => ` ${i ? '      ' : tm}  ${i ? ' ' : (l.k === 'err' ? k.red('!') : k.amber('●'))} ${x}`)];
-    });
-    if (!lines.length) lines.push(` ${k.faint(a.account ? 'Nothing logged yet.' : (a.wait ?? 'Queued: waiting for room to start.'))}`);
-    if (!a.live) lines.push('', ` ${a.ok === false ? k.red(`Ended: ${a.error ?? 'failed'}`) : k.green('Finished.')}`);
-    const bodyH = Math.max(1, H - 4);
+      lines.push('');
+      txt.split('\n').filter((x, i, all) => x.trim() || (i > 0 && all[i - 1].trim())).flatMap((ln) => rows(paint(ln), n)).forEach((x, i) => lines.push(` ${i ? ' '.repeat(8) : gut}  ${i ? ' ' : l.k === 'err' ? k.red('!') : k.amber('●')} ${x}`));
+      lines.push('');
+    }
+    while (lines.length && !lines.at(-1)) lines.pop();
+    if (!lines.length) lines.push(` ${k.faint(a.account ? '         Nothing logged yet.' : `         ${a.wait ?? 'Queued: waiting for room to start.'}`)}`);
+    if (a.live) lines.push('', ` ${' '.repeat(8)}  ${k.green(SPIN[tick0 % SPIN.length])} ${k.faint(plan[nextI] ? one(plan[nextI].text, n) : 'working…')}`);
+    else lines.push('', ` ${' '.repeat(8)}  ${a.ok === false ? k.red(`Ended: ${a.error ?? 'failed'}`) : k.green('Finished.')}`);
+
+    const fixed = top.length + card.length + 2;
+    const bodyH = Math.max(3, H - fixed);
     const maxS = Math.max(0, lines.length - bodyH); if (vScroll > maxS) vScroll = maxS;
     const end = lines.length - vScroll;
     const body = lines.slice(Math.max(0, end - bodyH), end); while (body.length < bodyH) body.push('');
-    const foot = spread(`  ${k.mute('↑↓ PgUp PgDn')} ${k.faint('scroll')}  ${k.mute('End')} ${k.faint('follow')}  ${a.live ? `${k.mute('h')} ${k.faint('hand over')}  ` : ''}${k.mute('esc')} ${k.faint('back')}`, k.faint(`${vScroll ? `${vScroll} lines below · ` : 'following · '}${(a.trail ?? []).length} steps `), W);
-    const all = [head1, k.faint('─'.repeat(W)), ...body, k.faint('─'.repeat(W)), foot].slice(0, H);
+    const foot = spread(`  ${k.mute('↑↓ PgUp PgDn')} ${k.faint('scroll')}  ${k.mute('End')} ${k.faint('follow')}  ${a.live ? `${k.mute('h')} ${k.faint('hand over')}  ` : ''}${k.mute('esc')} ${k.faint('back')}`, k.faint(`${vScroll ? `${vScroll} lines below · ` : 'following · '}${trail.length} steps `), W);
+    const all = [...top, ...card, k.faint('─'.repeat(W)), ...body, foot].slice(0, H); while (all.length < H) all.push('');
     out.write(`\x1b[?25l\x1b[H${all.map((l) => `${fit(l, W)}\x1b[K`).join('\r\n')}`);
   }
   const openLog = (id) => { view = id; vScroll = 0; draw(); };
