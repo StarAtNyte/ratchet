@@ -27,9 +27,9 @@ test('goal options come before the goal; a role takes harnesses and models', () 
 test('questions show numbered answers; routine ticket moves stay quiet', () => {
   const st = new State(); const ev = (e) => show(e, st.apply(e), st);
   ev({ kind: 'org.start', runId: 'r', goal: 'g' });
-  assert.match(ev({ kind: 'org.chat', runId: 'r', entry: { from: 'director', text: '', needs: { question: 'Which one?', options: ['A', 'B'] } } }), /Needs you\n {2}Which one\?\n {2}1 {2}A\n {2}2 {2}B/);
+  assert.match(ev({ kind: 'org.chat', runId: 'r', entry: { from: 'director', text: '', needs: { question: 'Which one?', options: ['A', 'B'] } } }), /Needs you.*\n {2}Which one\?\n {2}1 {2}A\n {2}2 {2}B/);
   const t = (status) => ev({ kind: 'org.ticket', runId: 'r', ticket: { id: 'T1', title: 'x', status } });
-  assert.equal(t('working'), null); assert.match(t('accepted'), /T1 +accepted +x/); assert.equal(t('accepted'), null);
+  assert.equal(t('working'), null); assert.match(t('accepted'), /accepted +x +T1/); assert.equal(t('accepted'), null);
 });
 
 test('ratchet run works on its own server and exits when the goal is done', { timeout: 110000 }, async () => {
@@ -40,7 +40,7 @@ test('ratchet run works on its own server and exits when the goal is done', { ti
   try {
     const bare = await go('cli', '--mock'); assert.equal(bare.code, 1); assert.match(bare.out, /not an interactive terminal/);
     const [r, team] = await Promise.all([go('run', '--mock', '--quick', 'speed up the parser'), go('team', 'reviewer', 'codex')]);
-    assert.equal(r.code, 0, r.out); assert.match(r.out, /Lead\n/); assert.match(r.out, /Finished/);
+    assert.equal(r.code, 0, r.out); assert.match(r.out, /Lead/); assert.match(r.out, /Finished/);
     assert.equal(team.code, 0, team.out); assert.match(team.out, /Reviewer +codex/);
     const link = new URL(readFileSync(join(home, 'url'), 'utf8').trim());
     const history = async (q) => { // read the stream up to `ready`

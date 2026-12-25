@@ -9,9 +9,10 @@ import { spawn } from 'node:child_process';
 import { Client, running, start } from './client.mjs';
 import { PRESETS } from './endpoints.mjs';
 
-const color = process.stdout.isTTY && !process.env.NO_COLOR;
-const sgr = (a, b) => (s) => (color ? `\x1b[${a}m${s}\x1b[${b}m` : String(s));
-const c = { b: sgr(1, 22), dim: sgr(2, 22), red: sgr(31, 39), green: sgr(32, 39), yellow: sgr(33, 39), blue: sgr(36, 39), u: sgr(4, 24) };
+import { readFileSync } from 'node:fs';
+import { k, card, wordmark, caps, head, spread, pad, width } from './look.mjs';
+const c = { b: k.b, dim: k.mute, red: k.red, green: k.green, yellow: k.amber, blue: k.blue, u: k.u };
+const VERSION = (() => { try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; } catch { return ''; } })();
 /** Text from a model or a command must not be able to drive the terminal (escape codes, carriage returns). */
 export const plain = (s) => String(s ?? '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
 const cols = () => Math.max(40, Math.min(process.stdout.columns || 100, 110));
@@ -93,27 +94,60 @@ export class State {
 }
 const title = (r) => one(r.title || String(r.task ?? '').split('\n')[0] || r.id, 60);
 const openNeeds = (r) => { const i = r.chat.findLastIndex((x) => x.from === 'user'); return r.chat.slice(i + 1).findLast((x) => x.needs)?.needs ?? null; };
-const TICKET = { accepted: c.green, rejected: c.red, failed: c.red, blocked: c.red, dropped: c.dim };
+
 
 /** One event as terminal text, or null when it is not worth a line. */
+const TICK = { accepted: [k.green, '✓'], rework: [k.amber, '↺'], rejected: [k.red, '✗'], failed: [k.red, '✗'], blocked: [k.amber, '▲'], dropped: [k.mute, '·'] };
+const tick = (t) => { const [tint, g] = TICK[t.status] ?? [k.mute, '·']; const word = t.status === 'rework' ? 'sent back' : t.status; return `  ${tint(g)} ${pad(tint(word), 10)} ${k.text(one(t.title, cols() - 24))}  ${k.faint(t.id)}`; };
+const clock = (t) => new Date(t ?? Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 export function show(e, r, st, { watch = false } = {}) {
   if (e.kind === 'org.chat') {
     const x = e.entry;
-    if (x.from === 'user') return `\n${c.b(c.blue('You'))}\n${wrap(x.text)}`;
-    if (x.needs) return `\n${c.b(c.yellow('Needs you'))}\n${wrap(x.needs.question)}${(x.needs.options ?? []).map((o, i) => `\n  ${c.b(i + 1)}  ${plain(o)}`).join('')}${x.needs.options?.length ? `\n  ${c.dim('type a number, or your own answer')}` : ''}`;
-    const p = x.parts && [['Where we stand', x.parts.where], ['Running now', x.parts.running], ['Stuck', x.parts.stuck], ['Next', x.parts.next]].filter(([, v]) => v).map(([k, v]) => `  ${c.b(k)}\n${wrap(v)}`).join('\n');
-    const plan = (x.plan ?? []).map((w, i) => `\n  ${c.b(`${i + 1}. ${one(w.title)}`)}\n${wrap(w.objective, cols(), '     ')}`).join('');
-    const head = x.error ? c.red('Lead') : c.b(x.report ? 'Report' : x.brief ? 'Briefing' : 'Lead');
-    return `\n${head}\n${p || wrap(x.text)}${plan}`;
+    if (x.from === 'user') return `\n${k.amber('›')} ${k.text(wrap(x.text, cols(), '  ').trimStart())}`;
+    if (x.needs) {
+      const opts = (x.needs.options ?? []).map((o, i) => `${k.b(k.amber(String(i + 1)))}  ${plain(o)}`);
+      return `\n${head('▲', 'Needs you', clock(x.t), k.amber)}\n${wrap(x.needs.question)}${opts.length ? `\n${opts.map((o) => `  ${o}`).join('\n')}\n  ${c.dim('type a number, or your own answer')}` : ''}`;
+    }
+    const p = x.parts && [['Where we stand', x.parts.where], ['Running now', x.parts.running], ['Stuck', x.parts.stuck], ['Next', x.parts.next]].filter(([, v]) => v).map(([kk, v]) => `  ${k.amber(kk)}\n${wrap(v, cols(), '    ')}`).join('\n');
+    const plan = (x.plan ?? []).map((w, i) => `\n  ${k.green(`${i + 1}`)}  ${k.b(one(w.title))}\n${wrap(w.objective, cols(), '     ')}`).join('');
+    const name = x.error ? 'Lead' : x.report ? 'Report' : x.brief ? 'Briefing' : x.checkin ? 'Check-in' : 'Lead';
+    return `\n${head('◆', name, clock(x.t), x.error ? k.red : k.green)}\n${p || wrap(x.text)}${plan}`;
   }
-  if (e.kind === 'org.approval' && e.pending) return `\n${c.b(c.yellow('Approve?'))}\n${wrap(e.card?.text ?? 'The lead is waiting for your approval of the plan.')}\n  ${c.dim('/yes to go ahead, or type what to change')}`;
-  if (e.kind === 'org.ticket') return e.ticket.status === r.was || (!watch && !['accepted', 'rework', 'rejected', 'failed', 'blocked'].includes(e.ticket.status)) ? null : `  ${c.dim(e.ticket.id.padEnd(4))} ${(TICKET[e.ticket.status] ?? c.dim)(String(e.ticket.status).padEnd(11))} ${one(e.ticket.title, cols() - 22)}`;
-  if (e.kind === 'agent.assign' && watch) return c.dim(`  ${e.agentId} started on ${e.account}${e.model ? ` · ${e.model}` : ''}`);
-  if (e.kind === 'agent.log' && watch && ['tool', 'text', 'err'].includes(e.logKind)) return c.dim(`  ${e.agentId} ${e.logKind === 'tool' ? '$ ' : ''}${one(e.text, cols() - e.agentId.length - 6)}`);
-  if (e.kind === 'agent.failover') return c.dim(`  ${e.agentId} moved off ${e.from} (limit reached)`);
-  if (e.kind === 'pool.wait') return c.yellow(`  Every account is limited; work waits until ${new Date(e.until).toLocaleTimeString()}`);
-  if (e.kind === 'run.end' && e.note !== 'answered') { const ok = [...r.tickets.values()].filter((t) => t.status === 'accepted').length; return `\n${e.status === 'done' ? c.green('Finished') : c.yellow(e.status[0].toUpperCase() + e.status.slice(1))}${r.tickets.size ? c.dim(` · ${ok} of ${r.tickets.size} tickets accepted`) : ''}${r.cost ? c.dim(` · $${r.cost.toFixed(2)}`) : ''}`; }
+  if (e.kind === 'org.approval' && e.pending) return `\n${head('▲', 'Approve?', '', k.amber)}\n${wrap(e.card?.text ?? 'The lead is waiting for your approval of the plan.')}\n  ${c.dim('/yes to go ahead, or type what to change')}`;
+  if (e.kind === 'org.ticket') return e.ticket.status === r.was || (!watch && !['accepted', 'rework', 'rejected', 'failed', 'blocked'].includes(e.ticket.status)) ? null : tick(e.ticket);
+  if (e.kind === 'agent.assign' && watch) return `  ${k.amber('●')} ${k.mute(`${e.agentId} started on ${e.account}${e.model ? ` · ${e.model}` : ''}`)}`;
+  if (e.kind === 'agent.log' && watch && ['tool', 'text', 'err'].includes(e.logKind)) return `  ${k.faint('│')} ${k.amber(e.agentId)} ${(e.logKind === 'err' ? k.red : e.logKind === 'tool' ? k.mute : k.text)(one(e.text, cols() - e.agentId.length - 8))}`;
+  if (e.kind === 'agent.failover') return `  ${k.amber('↷')} ${k.mute(`${e.agentId} moved off ${e.from} (limit reached)`)}`;
+  if (e.kind === 'pool.wait') return `  ${k.amber('◷')} ${k.amber(`Every account is limited; work waits until ${new Date(e.until).toLocaleTimeString()}`)}`;
+  if (e.kind === 'run.end' && e.note !== 'answered') { const ok = [...r.tickets.values()].filter((t) => t.status === 'accepted').length; return `\n${e.status === 'done' ? head('✓', 'Finished', '', k.green) : head('■', e.status[0].toUpperCase() + e.status.slice(1), '', k.amber)}${r.tickets.size ? c.dim(`  ${ok} of ${r.tickets.size} tasks accepted`) : ''}${r.cost ? c.dim(` · $${r.cost.toFixed(2)}`) : ''}`; }
   return null;
+}
+
+/** The opening screen: the wordmark, the team as a card, the keys, a tip, and where you are. */
+const TIPS = [
+  [`/status`, 'what every agent is doing right now'], ['/watch', 'follow each agent step by step'], ['/team', 'who plays which role, on which model'],
+  ['/web', 'the same chats in the browser'], ['!<command>', 'runs in the workspace shell'], ['Ctrl+C twice', 'leaves; the work goes on in the background'],
+];
+export function splash({ dir, on, roster, mock, started, chats, live }) {
+  const n = cols(); const w = Math.min(n - 4, 96);
+  const fam = [...new Set(on.map((a) => a.harness))];
+  const lead = roster?.director ?? fam[0] ?? 'none';
+  const workers = roster?.workers ?? fam.filter((f) => f !== lead);
+  const left = on.length ? `${k.green(lead)} ${k.mute('leads')}  ${k.faint('·')}  ${k.amber(workers.join(', ') || lead)} ${k.mute('work')}` : k.amber('No accounts yet');
+  const right = k.mute(`${on.length} account${on.length === 1 ? '' : 's'}${mock ? ' · simulated' : ''}`);
+  const top = live ? k.text(`${live} chat${live > 1 ? 's' : ''} working here — opening the latest`) : chats ? k.mute(`describe a goal, or /chats for the ${chats} earlier here`) : k.mute('describe a goal… "make the parser twice as fast"');
+  const tip = TIPS[Math.floor(Date.now() / 60000) % TIPS.length];
+  return [
+    '',
+    wordmark([k.mute(caps('lead + team')), k.faint(VERSION ? `v${VERSION}` : ''), ''], n),
+    '',
+    card([top, '', spread(left, right, w - 4)], { w }),
+    `  ${spread('', `${k.text('/')} ${k.mute('commands')}   ${k.text('↑')} ${k.mute('history')}   ${k.text('!')} ${k.mute('shell')}   ${k.text('/web')} ${k.mute('browser')}`, w)}`,
+    on.length ? '' : `\n  ${k.amber('●')} Sign in to a CLI (claude, codex, agy) and run ${k.b('/account add claude')}, or connect an API: ${k.b('ratchet models add')}`,
+    `  ${k.amber('●')} ${k.amber('Tip')} ${k.b(tip[0])} ${k.mute(tip[1])}`,
+    '',
+    `  ${k.b(k.text(dir))} ${k.faint('·')} ${k.mute(started ? 'started Ratchet in the background' : 'connected to Ratchet')}${VERSION ? ` ${k.faint('·')} ${k.mute(`v${VERSION}`)}` : ''}`,
+  ].join('\n');
 }
 
 // ---------- connecting ----------
@@ -260,16 +294,19 @@ async function interactive({ cl, started, mock }) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, historySize: 200, completer: (l) => { const h = names.filter((n) => n.startsWith(l)); return [l.startsWith('/') && !l.includes(' ') ? h : [], l]; } });
   const prompt = () => {
     const r = cur && st.runs.get(cur); let s = '';
-    if (r?.status === 'running') { const live = [...r.agents.values()].filter((a) => a.live).length; const t = [...r.tickets.values()]; s = `${r.approval ? 'waiting for you' : r.phase ?? 'working'}${live ? ` · ${live} agent${live > 1 ? 's' : ''}` : ''}${t.length ? ` · ${t.filter((x) => x.status === 'accepted').length}/${t.length}` : ''} `; }
-    rl.setPrompt(`${c.dim(s)}${c.b('›')} `);
+    if (r?.status === 'running') { const live = [...r.agents.values()].filter((a) => a.live).length; const t = [...r.tickets.values()]; s = `${r.approval ? k.amber('waiting for you') : k.green(r.phase ?? 'working')}${live ? k.mute(` · ${live} agent${live > 1 ? 's' : ''}`) : ''}${t.length ? k.mute(` · ${t.filter((x) => x.status === 'accepted').length}/${t.length}`) : ''} `; }
+    rl.setPrompt(`${s}${k.b(k.amber('›'))} `);
   };
   // print above the line being typed, then put it back
   const out = (text) => { if (leaving) return; const { rows } = rl.getCursorPos(); readline.cursorTo(process.stdout, 0); if (rows) readline.moveCursor(process.stdout, 0, -rows); readline.clearScreenDown(process.stdout); process.stdout.write(`${text}\n`); prompt(); rl.prompt(true); };
   let sig = '';
   const refresh = () => { const old = sig; prompt(); sig = rl.getPrompt(); if (sig !== old) { const { rows } = rl.getCursorPos(); readline.cursorTo(process.stdout, 0); if (rows) readline.moveCursor(process.stdout, 0, -rows); readline.clearScreenDown(process.stdout); rl.prompt(true); } };
-  const open = (id, tail = 6) => { cur = id; const r = st.runs.get(id); if (!r) return; out([`${c.b(title(r))} ${c.dim(r.status)}`, ...r.chat.slice(-tail).map((entry) => show({ kind: 'org.chat', entry }, r, st))].join('\n')); if (r.approval) out(show({ kind: 'org.approval', pending: true, card: r.approval }, r, st)); };
+  const open = (id, tail = 6) => { cur = id; const r = st.runs.get(id); if (!r) return; out([`\n${k.faint('──')} ${k.b(k.text(title(r)))} ${k.mute(r.status)} ${k.faint('─'.repeat(Math.max(2, cols() - width(title(r)) - width(r.status) - 6)))}`, ...r.chat.slice(-tail).map((entry) => show({ kind: 'org.chat', entry }, r, st))].join('\n')); if (r.approval) out(show({ kind: 'org.approval', pending: true, card: r.approval }, r, st)); };
   const leave = () => { if (leaving) return; const n = st.chats().filter((r) => r.status === 'running').length; leaving = true; rl.close(); ac.abort(); console.log(n ? c.dim(`${n} chat${n > 1 ? 's keep' : ' keeps'} working in the background. Come back with  ratchet , end it with  ratchet stop`) : c.dim('Bye.')); process.exit(0); };
 
+  // who leads and who works, for the opening card
+  let rosterLine = null;
+  try { const { roster } = await cl.call('GET', '/api/org/roster'); const one = (x) => (x?.accounts?.length ? x.accounts[0].replace(/-\d+$/, '') : x?.harnesses?.[0] ?? null); const lead = one(roster.roles.director); const w = [...new Set(['engineer', 'researcher'].map((x) => one(roster.roles[x])).filter(Boolean))]; if (lead) rosterLine = { director: lead, workers: w }; } catch { /* the card falls back to the accounts */ }
   cl.follow((e) => {
     const r = st.apply(e);
     if (e.kind === 'ready' && !greeted) {
@@ -277,7 +314,8 @@ async function interactive({ cl, started, mock }) {
       const on = [...st.accounts.values()].filter((a) => a.enabled !== false && a.authed !== false);
       const fam = [...new Set(on.map((a) => a.harness))];
       const chats = st.chats(); const live = chats.filter((x) => x.status === 'running');
-      out(`${c.b('Ratchet')} ${c.dim(`${st.settings.dir.replace(homedir(), '~')}${mock ? ' · simulated agents' : ''}${started ? ' · started in the background' : ''}`)}\n${on.length ? c.dim(`${on.length} account${on.length > 1 ? 's' : ''}: ${fam.join(', ')}`) : c.yellow('No accounts yet. Sign in to a CLI (claude, codex, agy) and run  /account add claude , or connect an API:  ratchet models add')}${chats.length ? c.dim(`\n${chats.length} earlier chat${chats.length > 1 ? 's' : ''} here: /chats`) : ''}\n${c.dim('Type a goal to start. /help lists commands.')}`);
+      void fam;
+      out(splash({ dir: st.settings.dir.replace(homedir(), '~'), on, roster: rosterLine, mock, started, chats: chats.length, live: live.length }));
       if (live.length) open(live.at(-1).id, 3);
       return;
     }
@@ -291,7 +329,7 @@ async function interactive({ cl, started, mock }) {
   const begin = async (words) => {
     const o = parseGoal(words); if (!o.goal) throw new Error('usage: /new [-m mode] [--quick|--deep] [--plan] [--budget usd] <goal>');
     if (st.modes?.length && !st.modes.some((m) => m.id === o.mode)) throw new Error(`modes: ${st.modes.map((m) => m.id).join(', ')}`);
-    cur = (await cl.call('POST', '/api/org/start', o)).runId; out(c.dim(`  started${o.size !== 'standard' ? ` · ${o.size}` : ''} · ${cur}`));
+    cur = (await cl.call('POST', '/api/org/start', o)).runId; out(`  ${k.green('◆')} ${k.mute(`started${o.size !== 'standard' ? ` · ${o.size}` : ''} · the lead is planning`)}`);
   };
   const handle = async (text) => {
     if (!text) return;
@@ -308,14 +346,21 @@ async function interactive({ cl, started, mock }) {
       return pass(text.slice(1));
     }
     switch (cmd) {
-      case 'help': case '?': return out(HELP.map(([k, d]) => `  ${c.b(k)}\n      ${d}`).join('\n'));
+      case 'help': case '?': return out(['', head('◆', 'Commands', '', k.green), ...HELP.map(([kk, d]) => `  ${pad(k.amber(kk.length > 34 ? `${kk.slice(0, 33)}…` : kk), 36)} ${k.mute(d)}`)].join('\n'));
       case 'new': if (!a.length) { cur = null; return out(c.dim('  Type the goal of the new chat.')); } return begin(a);
-      case 'chats': { const l = st.chats(); return out(l.length ? l.map((r, i) => `  ${c.b(String(i + 1).padStart(2))}  ${(r.status === 'running' ? c.green : c.dim)(String(r.approval ? 'waiting' : r.status).padEnd(11))} ${title(r)}${r.id === cur ? c.dim('  (open)') : ''}`).join('\n') : c.dim('  No chats in this folder yet.')); }
+      case 'chats': { const l = st.chats(); return out(l.length ? ['', head('◆', 'Chats', st.settings.dir.replace(homedir(), '~'), k.green), ...l.map((r, i) => `  ${k.faint(String(i + 1).padStart(2, '0'))}  ${r.status === 'running' ? (r.approval ? k.amber('●') : k.green('●')) : k.faint('○')} ${k.text(pad(title(r), 62))} ${(r.status === 'running' ? (r.approval ? k.amber : k.green) : k.mute)(r.approval ? 'waiting' : r.status)}${r.id === cur ? k.amber('  ‹') : ''}`)].join('\n') : c.dim('  No chats in this folder yet.')); }
       case 'open': { const r = st.chats()[Number(a[0]) - 1] ?? st.chats().find((x) => x.id === a[0]); if (!r) throw new Error('usage: /open <number from /chats>'); return open(r.id, 10); }
       case 'status': {
         const r = need(); const live = [...r.agents.values()].filter((x) => x.live);
-        return out([`${c.b(title(r))} ${c.dim(`${r.status}${r.phaseText ? ` · ${r.phaseText}` : ''}${r.tokens ? ` · ${Math.round(r.tokens / 1000)}k tokens` : ''}${r.cost ? ` · $${r.cost.toFixed(2)}` : ''}`)}`,
-          ...[...r.tickets.values()].map((t) => `  ${c.dim(t.id.padEnd(4))} ${(TICKET[t.status] ?? ((x) => x))(String(t.status).padEnd(11))} ${one(t.title, cols() - 22)}`), ...(live.length ? [c.b('Running now')] : []), ...live.map((x) => `  ${one(x.title, 50)} ${c.dim(`${x.role} · ${x.account ?? 'waiting for an account'}${x.model ? ` · ${x.model}` : ''}`)}`)].join('\n'));
+        const n = Math.min(cols() - 2, 100);
+        const ts = [...r.tickets.values()]; const done = ts.filter((t) => t.status === 'accepted').length;
+        const bar = ts.length ? `${k.green('━'.repeat(Math.round((done / ts.length) * 24)))}${k.faint('━'.repeat(24 - Math.round((done / ts.length) * 24)))}` : '';
+        return out([
+          '', spread(`${k.b(k.text(title(r)))}  ${k.mute(r.phaseText ?? r.status)}`, k.mute(`${r.tokens ? `${Math.round(r.tokens / 1000)}k tokens` : ''}${r.cost ? ` · $${r.cost.toFixed(2)}` : ''}`), n),
+          ...(ts.length ? [`${bar}  ${k.mute(`${done} of ${ts.length} accepted`)}`] : []),
+          ...(live.length ? ['', head('◆', 'Running now', `${live.length} agent${live.length > 1 ? 's' : ''}`, k.green), ...live.map((x) => `  ${spread(`${k.amber('●')} ${pad(k.amber(x.role ?? 'agent'), 11)} ${k.text(one(x.title, n - 50))}`, k.mute(`${x.account ?? 'waiting for an account'}${x.model ? ` · ${x.model}` : ''}`), n - 2)}`)] : []),
+          ...(ts.length ? ['', head('◇', 'Tasks', '', k.mute), ...ts.map(tick)] : []),
+        ].join('\n'));
       }
       case 'watch': watch = !watch; return out(c.dim(watch ? '  Showing every agent’s steps. /watch turns it off.' : '  Agent steps hidden.'));
       case 'yes': case 'approve': { const r = need(); if (!r.approval) throw new Error('Nothing is waiting for approval.'); return void await cl.call('POST', '/api/org/approve', { runId: r.id, ok: true }); }
