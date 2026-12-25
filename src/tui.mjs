@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { k, width, head, spread } from './look.mjs';
 import { running } from './client.mjs';
 import { PRESETS } from './endpoints.mjs';
-import { State, show, parseGoal, team, openUrl, title, openNeeds, tick, PASS, one, tint } from './cli.mjs';
+import { State, show, parseGoal, parseTeam, team, openUrl, title, openNeeds, tick, PASS, one, tint } from './cli.mjs';
 
 const out = process.stdout;
 const TOKEN = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|[\s\S]/gu;
@@ -42,7 +42,8 @@ const COMMANDS = [
   ['pause', '[minutes]', 'pause the team now, optionally for a while'],
   ['continue', '', 'pick the open chat up again'],
   ['agents', '', 'every running agent: where, how long, what it last said'],
-  ['log', '<agent|task>', 'the latest steps of one agent'],
+  ['agent', '[id]', 'pick a working agent and open its log (or ↓ from the input)'],
+  ['log', '<agent|task>', 'open one agent\'s full log'],
   ['tasks', '', 'every task and its state'],
   ['chats', '', 'chats in this folder'],
   ['open', '<n>', 'open a chat from /chats'],
@@ -59,9 +60,10 @@ const COMMANDS = [
   ['stop', '', 'stop the open chat'],
   ['watch', '', 'every agent step in the conversation (on/off)'],
   ['details', '', 'show or hide the live team panel (Ctrl+T)'],
-  ['team', '[role harness,…]', 'who leads, works and reviews'],
-  ['usage', '', 'accounts, their quota and state'],
-  ['models', '[add|use|rm]', 'models through API endpoints'],
+  ['setup', '', 'team, models, accounts, parallel agents, git, sandbox: step by step'],
+  ['team', '[role harness,…]', 'who leads, works and reviews (pick from lists)'],
+  ['usage', '', 'every account: quota bars, resets, limits, spend'],
+  ['models', '[use|rm]', 'add a model through an API, step by step'],
   ['mode', 'yolo|auto', 'agents without or with a sandbox'],
   ['set', '<key> <value>', 'agents, slots, push, autoresume…'],
   ['dir', '[path]', 'the workspace folder'],
@@ -112,7 +114,7 @@ export async function tui({ cl, started, mock }) {
   const st = new State(); const ac = new AbortController();
   let cur = null; let watch = false; let passing = 0; let greeted = false; let leaving = false; let details = true;
   let src = []; let wrapped = []; let wrapW = 0; let scroll = 0; let unseen = 0;
-  let buf = ''; let pos = 0; let hist = []; let hi = -1; let draft = ''; let sel = 0; let notice = ''; let noticeT = 0; let armed = 0; let tick0 = 0;
+  let buf = ''; let pos = 0; let hist = []; let hi = -1; let draft = ''; let sel = 0; let notice = ''; let noticeT = 0; let focus = 'input'; let agSel = 0; let picker = null; let ask = null; let view = null; let vScroll = 0; let armed = 0; let tick0 = 0;
 
   // ---------- the conversation ----------
   const bodyW = () => Math.max(20, (out.columns || 100) - 2);
@@ -138,12 +140,13 @@ export async function tui({ cl, started, mock }) {
   let pend = false;
   const draw = () => { if (pend || leaving) return; pend = true; setImmediate(() => { pend = false; frame(); }); };
   const palette = () => {
-    if (!buf.startsWith('/') || /\s/.test(buf)) return [];
+    if (picker || ask || !buf.startsWith('/') || /\s/.test(buf)) return [];
     const q = buf.slice(1).toLowerCase();
     return COMMANDS.filter(([n]) => n.startsWith(q)).concat(q ? COMMANDS.filter(([n, , d]) => !n.startsWith(q) && (n.includes(q) || d.toLowerCase().includes(q))) : []);
   };
   /** The input as rows of the box's inner width, and where the cursor falls. */
-  const layoutInput = (iw) => {
+  const layoutInput = (iw) => { const text = ask?.secret ? '•'.repeat(buf.length) : buf; return layoutText(iw, text); };
+  const layoutText = (iw, buf) => {
     const lines = ['']; let r = 0; let c = 0; let cr = 0; let cc = 0; let i = 0;
     for (const ch of buf) {
       if (ch === '\n') { if (i === pos) { cr = r; cc = c; } lines.push(''); r++; c = 0; }
@@ -155,6 +158,7 @@ export async function tui({ cl, started, mock }) {
   };
   function frame() {
     if (leaving) return;
+    if (view) return logFrame();
     const W = out.columns || 100; const H = out.rows || 30;
     if (wrapW !== bodyW()) rewrap();
     const r = cur && st.runs.get(cur);
@@ -174,7 +178,7 @@ export async function tui({ cl, started, mock }) {
     const maxIn = Math.min(8, Math.max(1, Math.floor(H / 4)));
     const first = Math.max(0, Math.min(cr - maxIn + 1, il.length - maxIn));
     const shown = il.slice(first, first + maxIn);
-    const ph = !buf ? (r ? (busy ? 'Talk to the lead, or steer the team…' : 'Say "continue", ask a question, or give a new goal…') : 'Describe a goal… "make the parser twice as fast"') : '';
+    const ph = !buf ? (ask ? ask.label : picker ? 'type to filter · ↑↓ choose · ↵ pick · esc cancel' : r ? (busy ? 'Talk to the lead, or steer the team…' : 'Say "continue", ask a question, or give a new goal…') : 'Describe a goal… "make the parser twice as fast"') : '';
     const box = [
       k.faint(`╭${'─'.repeat(W - 2)}╮`),
       ...shown.map((l, i) => `${k.faint('│')} ${i === 0 && first === 0 ? k.b(k.amber('›')) : ' '} ${ph && i === 0 ? k.faint(ph) : k.text(l)}${' '.repeat(Math.max(0, iw - (ph && i === 0 ? width(ph) : [...l].length)))} ${k.faint('│')}`),
@@ -194,25 +198,32 @@ export async function tui({ cl, started, mock }) {
       ...(q.options?.length ? [`   ${q.options.map((o, i) => `${k.b(k.amber(String(i + 1)))} ${k.text(one(o, 40))}`).join(k.faint('   ·   '))}   ${k.faint('type a number, or your own answer')}`] : []),
     ] : r?.approval ? [`${k.amber(' ▲ Approve the plan?')}  ${k.mute('/yes to go ahead, /no <why> to change it')}`] : [];
 
-    const team = details && busy && live.length ? [
-      spread(` ${k.green('●')} ${k.text(`${live.length} working`)}${ts.length ? k.mute(` · ${acc} of ${ts.length} accepted`) : ''}`, k.faint('Ctrl+T hides '), W),
-      ...live.slice(0, Math.min(6, Math.max(1, Math.floor(H / 6)))).map((a) => {
+    // the team under the input, like Claude Code's background tasks: ↓ moves into it, Enter opens an agent's log
+    if (agSel >= live.length) agSel = Math.max(0, live.length - 1);
+    if (focus === 'agents' && !live.length) focus = 'input';
+    const lim = focus === 'agents' ? Math.min(live.length, Math.max(3, Math.floor(H / 3))) : Math.min(live.length, Math.min(5, Math.max(1, Math.floor(H / 7))));
+    const from = focus === 'agents' ? Math.max(0, Math.min(agSel - Math.floor(lim / 2), live.length - lim)) : 0;
+    const team = (details || focus === 'agents') && live.length ? [
+      ...live.slice(from, from + lim).map((a, j) => {
+        const i = from + j; const on = focus === 'agents' && i === agSel;
         const who = `${cap(a.role ?? 'agent')}${a.account ? ` ${fam(a.account)}` : ''}`;
         const task = plainLine(a.title).replace(/^(T\d+)\s+/, '');
         const what = !a.account ? (a.wait ?? 'queued: waiting for room') : (a.said || a.step || 'starting…');
-        const room = Math.max(10, W - 38);
-        return `   ${a.account ? k.amber('◆') : k.faint('◇')} ${k.faint(a.id.replace(/~$/, '').replace(/\.a\d+$/, '').padEnd(6))} ${k.text(who.padEnd(18).slice(0, 18))} ${k.faint(ago(a.t).padStart(4))}  ${k.text(one(task, Math.min(34, Math.floor(room / 2.5))))} ${k.faint('·')} ${(a.account ? k.mute : k.faint)(one(plainLine(what), room - Math.min(34, Math.floor(room / 2.5)) - 3))}`;
+        const room = Math.max(10, W - 40); const tw = Math.min(34, Math.floor(room / 2.5));
+        const row = `${a.account ? k.amber('◆') : k.faint('◇')} ${k.faint(a.id.replace(/~$/, '').replace(/\.a\d+$/, '').padEnd(6))} ${k.text(who.padEnd(18).slice(0, 18))} ${k.faint(ago(a.t).padStart(4))}  ${k.text(one(task, tw))} ${k.faint('·')} ${(a.account ? k.mute : k.faint)(one(plainLine(what), room - tw - 3))}`;
+        return on ? `${k.amber(' ›')} \x1b[48;2;42;36;30m${row}\x1b[49m` : `   ${row}`;
       }),
-      ...(live.length > 6 ? [`   ${k.faint(`+${live.length - 6} more · /agents`)}`] : []),
+      ...(live.length > from + lim ? [`   ${k.faint(`+${live.length - from - lim} more${focus === 'agents' ? '' : ' · ↓ to look through them'}`)}`] : []),
     ] : [];
 
-    const hint = Date.now() - noticeT < 4000 && notice ? k.amber(`  ${notice}`) : scroll ? k.amber(`  ↓ ${unseen ? `${unseen} new lines · ` : ''}End to jump back`) : `  ${k.mute('/')} ${k.faint('for commands')}  ${k.mute('!')} ${k.faint('for shell')}  ${k.mute('⇧↵')} ${k.faint('new line')}${live.length ? `  ${k.mute('^T')} ${k.faint(details ? 'hide team' : 'show team')}` : ''}`;
+    const hint = Date.now() - noticeT < 4000 && notice ? k.amber(`  ${notice}`) : focus === 'agents' ? `  ${k.mute('↑↓')} ${k.faint('choose')}  ${k.mute('↵')} ${k.faint('open log')}  ${k.mute('h')} ${k.faint('hand over')}  ${k.mute('esc')} ${k.faint('back to typing')}` : scroll ? k.amber(`  ↓ ${unseen ? `${unseen} new lines · ` : ''}End to jump back`) : `  ${k.mute('/')} ${k.faint('for commands')}  ${k.mute('!')} ${k.faint('for shell')}  ${k.mute('⇧↵')} ${k.faint('new line')}${live.length ? `  ${k.mute('↓')} ${k.faint('team')}  ${k.mute('^T')} ${k.faint(details ? 'hide' : 'show')}` : ''}`;
     const where = `${r ? `${k.mute(one(title(r), 40))} ${k.faint('·')} ` : ''}${k.faint((st.settings?.dir ?? '').replace(homedir(), '~'))}${mock ? k.faint(' · simulated') : ''} `;
     const foot = spread(hint, fit(where, Math.max(0, W - width(hint) - 2)), W);
 
     // the conversation runs from the top and the input follows it, as in Claude Code; once the screen is full it scrolls
-    const above = [...team, ...(team.length ? [''] : []), ...needs, ...(needs.length ? [''] : []), ...status];
-    const below = pal.length ? palRows : [foot];
+    const above = [...needs, ...(needs.length ? [''] : []), ...status];
+    const pick = picker ? pickRows(W, H) : null;
+    const below = pick ?? (ask ? [`  ${k.faint(ask.hint ?? '↵ done · esc cancel')}`] : pal.length ? palRows : [...team, foot]);
     const fixed = above.length + box.length + below.length;
     const bodyH = Math.max(1, H - fixed);
     const maxScroll = Math.max(0, wrapped.length - bodyH); if (scroll > maxScroll) scroll = maxScroll; if (!scroll) unseen = 0;
@@ -229,6 +240,115 @@ export async function tui({ cl, started, mock }) {
     o += `\x1b[${boxTop + cursorRow + 1};${Math.min(W, cursorCol)}H\x1b[?25h`;
     out.write(o);
   }
+
+  // ---------- picking from a list: setup, team, models ----------
+  const pickItems = () => { if (!picker) return []; const q = buf.toLowerCase().trim(); return picker.items.filter((x) => !q || `${x.label} ${x.detail ?? ''}`.toLowerCase().includes(q)); };
+  function pickRows(W, H) {
+    const items = pickItems(); if (picker.sel >= items.length) picker.sel = Math.max(0, items.length - 1);
+    const lim = Math.max(4, Math.min(12, H - 12)); const from = Math.max(0, Math.min(picker.sel - Math.floor(lim / 2), items.length - lim));
+    return [
+      `  ${k.b(k.amber(picker.title))}${picker.note ? `  ${k.faint(picker.note)}` : ''}`,
+      ...items.slice(from, from + lim).map((x, j) => { const on = from + j === picker.sel; return `${on ? k.amber('  › ') : '    '}${(on ? (t) => k.b(k.amber(t)) : k.text)(x.label)}${x.detail ? `  ${k.mute(one(x.detail, W - width(x.label) - 10))}` : ''}`; }),
+      ...(items.length > from + lim ? [`    ${k.faint(`+${items.length - from - lim} more · type to filter`)}`] : []),
+      ...(items.length ? [] : [`    ${k.faint('nothing matches')}`]),
+    ];
+  }
+  /** Ask to choose from a list; resolves to the item, or null on Esc. */
+  const choose = (title, items, note = '') => new Promise((ok) => { buf = ''; pos = 0; focus = 'input'; picker = { title, items, note, sel: Math.max(0, items.findIndex((x) => x.current)), ok }; draw(); });
+  /** Ask for a line of text (hidden for a key); resolves to the text, or null on Esc. */
+  const prompt = (label, { secret = false, hint } = {}) => new Promise((ok) => { buf = ''; pos = 0; ask = { label, secret, hint, ok }; draw(); });
+  const settle = (v) => { if (picker) { const p0 = picker; picker = null; buf = ''; pos = 0; p0.ok(v); } else if (ask) { const a0 = ask; ask = null; buf = ''; pos = 0; a0.ok(v); } draw(); };
+
+  /** Who leads, works and reviews: pick a role, then a model family, then a model. */
+  async function setupTeam() {
+    const { roster, roles } = await cl.call('GET', '/api/org/roster');
+    const accts = (await cl.call('GET', '/api/metrics')).accounts.filter((x) => x.enabled !== false && x.authed !== false);
+    const fams = [...new Set(accts.map((x) => x.harness))];
+    const who = (r) => (r.accounts?.length ? r.accounts : r.harnesses?.length ? r.harnesses : ['any']).map((h) => `${h}${r.models?.[h] ? ` ${r.models[h]}` : ''}`).join(', ');
+    for (;;) {
+      const role = await choose('Which role?', [...Object.entries(roster.roles).map(([id, r]) => ({ label: roles[id]?.label ?? id, detail: who(r), value: id })), { label: 'Everyone', detail: 'every role at once', value: 'all' }, { label: 'Done', detail: '', value: null }], 'the lead plans, workers build, reviewers check from another family');
+      if (!role?.value) return;
+      const fam = await choose(`${role.label}: which model family?`, [...fams.map((h) => ({ label: h, detail: `${accts.filter((x) => x.harness === h).length} account(s)`, value: h })), { label: 'several', detail: 'more than one family, shared out', value: '*' }, { label: 'any', detail: 'whichever is free', value: 'any' }]);
+      if (!fam) continue;
+      let spec = fam.value;
+      if (fam.value === '*') { const t = await prompt('Families, comma separated (e.g. claude,codex)', { hint: `you have: ${fams.join(', ')} · ↵ done · esc cancel` }); if (!t) continue; spec = t.replace(/\s+/g, ''); }
+      else if (fam.value !== 'any') {
+        let models = []; try { models = (await cl.call('GET', `/api/models?harness=${encodeURIComponent(fam.value)}`)).models ?? []; } catch { /* the default then */ }
+        const m = await choose(`${role.label} on ${fam.value}: which model?`, [{ label: 'default', detail: 'what the CLI picks', value: '' }, ...models.map((x) => ({ label: x.id ?? String(x), detail: x.label && x.label !== x.id ? x.label : '', value: x.id ?? String(x) }))]);
+        if (!m) continue;
+        if (m.value) spec = `${fam.value}:${m.value}`;
+      }
+      const ids = role.value === 'all' ? Object.keys(roster.roles) : [role.value];
+      for (const id of ids) { roster.roles[id] = parseTeam(roster.roles[id], spec); if (!spec.includes(':') && fam.value !== 'any' && fam.value !== '*') delete roster.roles[id].models[fam.value]; }
+      Object.assign(roster, (await cl.call('POST', '/api/org/roster', { roster })).roster);
+      log(['', head('◆', 'Team', 'saved', k.green), ...Object.entries(roster.roles).map(([id, r]) => `  ${k.text((roles[id]?.label ?? id).padEnd(14))} ${k.mute(who(r))}`)].join('\n'));
+    }
+  }
+
+  /** A model through an API: provider, key (hidden), default model, then which role it plays. */
+  async function setupModel() {
+    const pv = await choose('Which provider?', [...Object.entries(PRESETS).map(([id, x]) => ({ label: x.label, detail: x.local ? 'runs locally, no key' : x.keyEnv && process.env[x.keyEnv] ? `key found in $${x.keyEnv}` : '', value: id })), { label: 'Another URL', detail: 'any OpenAI-compatible endpoint', value: '' }]);
+    if (!pv) return;
+    let name = pv.value; let url;
+    if (!name) { name = await prompt('A short name for it'); if (!name) return; url = await prompt('Its base URL (https://…/v1)'); if (!url) return; }
+    const p = PRESETS[name]; let key = null;
+    if (!p?.local) {
+      if (p?.keyEnv && process.env[p.keyEnv]) { const u = await choose(`Use the key in $${p.keyEnv}?`, [{ label: 'Yes', value: true }, { label: 'No, type another', value: false }], 'it is copied to Ratchet\'s key file'); if (!u) return; if (u.value) key = process.env[p.keyEnv]; }
+      if (!key) { key = await prompt(`API key for ${p?.label ?? name}${p ? '' : ' (empty if it needs none)'}`, { secret: true, hint: 'hidden as you type · ↵ done · esc cancel' }); if (key === null) return; }
+    }
+    say('Checking it…');
+    const r = await cl.call('POST', '/api/harnesses/endpoint', { name, baseUrl: url, key });
+    if (r.ok === false) { await cl.call('POST', '/api/cmd', { line: `models rm ${r.id}` }).catch(() => {}); throw new Error(`${r.message}. Nothing was added.`); }
+    let model = r.model;
+    if (!model && r.models?.length) { const m = await choose(`${r.id}: default model`, r.models.map((x) => ({ label: x.id, detail: x.label && x.label !== x.id ? x.label : '', value: x.id })), `${r.models.length} models · type to filter`); if (m) { model = m.value; await cl.call('POST', '/api/account/model', { id: r.id, model }); } }
+    say(`Added ${r.id}${model ? `, running ${model}` : ''}.`, k.green);
+    const go = await choose('Put it to work?', [{ label: 'Yes, choose its role', value: true }, { label: 'Not now', value: false }]);
+    if (go?.value) await setupTeam();
+  }
+
+  async function setup() {
+    const it = await choose('Set up', [
+      { label: 'Team', detail: 'who leads, works and reviews, on which models', value: 'team' },
+      { label: 'Add a model', detail: 'OpenAI, Anthropic, OpenRouter, a local server, any URL', value: 'model' },
+      { label: 'Sign in a CLI', detail: 'another Claude, Codex, Antigravity or OpenCode account', value: 'account' },
+      { label: 'Agents at once', detail: `how many run in parallel on this machine (now ${st.settings?.maxAgents || 'auto'})`, value: 'agents' },
+      { label: 'Git', detail: 'commit accepted work in your name, and push it', value: 'git' },
+      { label: 'Sandbox', detail: `agents with or without a sandbox (now ${st.settings?.mode ?? 'yolo'})`, value: 'mode' },
+    ]);
+    if (!it) return;
+    if (it.value === 'team') return setupTeam();
+    if (it.value === 'model') return setupModel();
+    if (it.value === 'account') { const h = await choose('Which CLI?', ['claude', 'codex', 'antigravity', 'opencode'].map((x) => ({ label: x, value: x })), 'it signs in with the CLI\'s own login'); if (h) { log(`\n${k.faint('/')}${k.text(`account add ${h.value}`)}`); await pass(`account add ${h.value}`); } return; }
+    if (it.value === 'agents') { const n = await choose('Agents at once', [0, 2, 3, 4, 6, 8, 12, 16].map((x) => ({ label: x ? String(x) : 'auto', detail: x ? '' : 'one per 2 GB of memory', value: x, current: (st.settings?.maxAgents ?? 0) === x }))); if (n) await pass(`set agents ${n.value}`); return; }
+    if (it.value === 'git') { const g = await choose('Git', [{ label: 'Commit and push', value: ['on', 'on'] }, { label: 'Commit only', value: ['on', 'off'] }, { label: 'Neither', value: ['off', 'off'] }], 'accepted work goes in under your name, never an agent\'s'); if (g) { await pass(`set commits ${g.value[0]}`); await pass(`set push ${g.value[1]}`); } return; }
+    if (it.value === 'mode') { const m = await choose('Sandbox', [{ label: 'yolo', detail: 'agents run anything (fastest)', value: 'yolo' }, { label: 'auto', detail: 'agents run sandboxed', value: 'auto' }]); if (m) await pass(`mode ${m.value}`); }
+  }
+
+  /** One agent's log, full screen: what it was asked, then every step it took, following live. */
+  function logFrame() {
+    const W = out.columns || 100; const H = out.rows || 30;
+    const r = cur && st.runs.get(cur); const a = r && (r.agents.get(view) ?? r.agents.get(`${view}~`));
+    if (!a) { view = null; return frame(); }
+    const head1 = spread(` ${a.live ? k.green(SPIN[tick0 % SPIN.length]) : a.ok === false ? k.red('✗') : k.green('✓')} ${k.b(k.text(`${cap(a.role ?? 'agent')} ${a.id.replace(/~$/, '')}`))}  ${k.mute(one(plainLine(a.title), W - 50))}`, k.faint(`${a.account ?? 'queued'}${a.model ? ` · ${a.model}` : ''} · ${ago(a.t)} `), W);
+    const n = W - 12;
+    const lines = (a.trail ?? []).flatMap((l) => {
+      const tm = k.faint(new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      const txt = String(l.x).replace(/\x1b\[[0-9;]*m/g, '');
+      if (l.k === 'tool') return [` ${tm}  ${k.faint('▸')} ${k.mute(one(txt.replace(/\s+/g, ' '), n))}`];
+      const paint = l.k === 'err' ? k.red : k.text;
+      return ['', ...txt.split('\n').flatMap((ln) => rows(paint(ln), n)).map((x, i) => ` ${i ? '      ' : tm}  ${i ? ' ' : (l.k === 'err' ? k.red('!') : k.amber('●'))} ${x}`)];
+    });
+    if (!lines.length) lines.push(` ${k.faint(a.account ? 'Nothing logged yet.' : (a.wait ?? 'Queued: waiting for room to start.'))}`);
+    if (!a.live) lines.push('', ` ${a.ok === false ? k.red(`Ended: ${a.error ?? 'failed'}`) : k.green('Finished.')}`);
+    const bodyH = Math.max(1, H - 4);
+    const maxS = Math.max(0, lines.length - bodyH); if (vScroll > maxS) vScroll = maxS;
+    const end = lines.length - vScroll;
+    const body = lines.slice(Math.max(0, end - bodyH), end); while (body.length < bodyH) body.push('');
+    const foot = spread(`  ${k.mute('↑↓ PgUp PgDn')} ${k.faint('scroll')}  ${k.mute('End')} ${k.faint('follow')}  ${a.live ? `${k.mute('h')} ${k.faint('hand over')}  ` : ''}${k.mute('esc')} ${k.faint('back')}`, k.faint(`${vScroll ? `${vScroll} lines below · ` : 'following · '}${(a.trail ?? []).length} steps `), W);
+    const all = [head1, k.faint('─'.repeat(W)), ...body, k.faint('─'.repeat(W)), foot].slice(0, H);
+    out.write(`\x1b[?25l\x1b[H${all.map((l) => `${fit(l, W)}\x1b[K`).join('\r\n')}`);
+  }
+  const openLog = (id) => { view = id; vScroll = 0; draw(); };
 
   // ---------- leaving ----------
   const restore = () => { out.write('\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l'); try { process.stdin.setRawMode(false); } catch { /* fine */ } };
@@ -254,7 +374,7 @@ export async function tui({ cl, started, mock }) {
     const r = st.apply(e);
     if (e.kind === 'agent.log' && r) {
       const a = r.agents.get(e.agentId) ?? r.agents.get(`${e.agentId}~`);
-      if (a) { const x = String(e.text ?? ''); if (['text', 'tool', 'err'].includes(e.logKind)) { (a.trail ??= []).push({ t: e.t ?? Date.now(), k: e.logKind, x }); if (a.trail.length > 60) a.trail.shift(); } if (e.logKind === 'text' && !/^\s*plan:/i.test(x)) a.said = x.split('\n').find((l) => l.trim()) ?? a.said; else if (e.logKind === 'tool') a.step = x; else if (e.logKind === 'sys' && !a.account) a.wait = /memory/i.test(x) ? 'queued: waiting for free memory' : /limit is|agents running/i.test(x) ? `queued: ${x.replace(/;.*$/, '')}` : /limited/i.test(x) ? 'queued: every account is rate-limited' : a.wait; }
+      if (a) { const x = String(e.text ?? ''); if (['text', 'tool', 'err'].includes(e.logKind)) { (a.trail ??= []).push({ t: e.t ?? Date.now(), k: e.logKind, x }); if (a.trail.length > 600) a.trail.shift(); } if (e.logKind === 'text' && !/^\s*plan:/i.test(x)) a.said = x.split('\n').find((l) => l.trim()) ?? a.said; else if (e.logKind === 'tool') a.step = x; else if (e.logKind === 'sys' && !a.account) a.wait = /memory/i.test(x) ? 'queued: waiting for free memory' : /limit is|agents running/i.test(x) ? `queued: ${x.replace(/;.*$/, '')}` : /limited/i.test(x) ? 'queued: every account is rate-limited' : a.wait; }
     }
     if (e.kind === 'ready' && !greeted) {
       greeted = true;
@@ -298,6 +418,9 @@ export async function tui({ cl, started, mock }) {
       await tell(pick ? `${pick} (re: ${q.question})` : text); return;
     }
     const [cmd, ...a] = text.slice(1).split(/\s+/);
+    if (cmd === 'setup' || cmd === 'config') return setup();
+    if (cmd === 'team' && !a.length) return setupTeam();
+    if (cmd === 'models' && (!a.length || a[0] === 'add')) return setupModel();
     if (PASS.includes(cmd)) {
       if (cmd === 'models' && a[0] === 'add' && !a.includes('--key-env') && !PRESETS[a[1]]?.local && !process.env[PRESETS[a[1]]?.keyEnv]) return say(`Keys are typed hidden, outside this screen. In another terminal:  ratchet models add ${a.slice(1).join(' ')}`);
       log(`\n${k.faint('/')}${k.text(text.slice(1))}`); return pass(text.slice(1));
@@ -315,12 +438,40 @@ export async function tui({ cl, started, mock }) {
         if (cmd === 'status') agentsView(r); return;
       }
       case 'agents': return agentsView(need());
-      case 'usage': log(`\n${k.faint('/')}${k.text('accounts')}`); return pass('accounts');
+      case 'usage': {
+        cl.call('POST', '/api/usage').catch(() => {});
+        const accts = [...st.accounts.values()].sort((x, y) => x.id.localeCompare(y.id, undefined, { numeric: true }));
+        if (!accts.length) return say('No accounts yet: /account add claude, or ratchet models add');
+        const bar = (u) => { const pct = Math.max(0, Math.min(100, Math.round(u * 100))); const f = Math.round(pct / 5); const tone = pct >= 90 ? k.red : pct >= 70 ? k.amber : k.green; return `${tone('━'.repeat(f))}${k.faint('━'.repeat(20 - f))} ${tone(`${String(pct).padStart(3)}%`)}`; };
+        const until = (t) => { const m = Math.max(0, Math.round((t - Date.now()) / 60000)); return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} d`; };
+        const outl = ['', head('◆', 'Usage', `${accts.filter((x) => x.enabled !== false).length} accounts in use`, k.green)];
+        for (const h of [...new Set(accts.map((x) => x.harness))]) {
+          outl.push('', `  ${k.b(k.text(cap(h)))}`);
+          for (const x of accts.filter((y) => y.harness === h)) {
+            const limited = x.status === 'limited' && x.limitedUntil > Date.now();
+            const state = x.authed === false ? k.red('signed out') : x.enabled === false ? k.faint('off') : limited ? k.amber(`limited · back in ${until(x.limitedUntil)}`) : x.load ? k.amber(`${x.load} running`) : k.green('ready');
+            const spend = x.usage?.tokens ? k.mute(`${Math.round(x.usage.tokens / 1000)}k tokens${x.usage.cost ? ` · $${x.usage.cost.toFixed(2)}` : ''} this session`) : '';
+            outl.push(`    ${k.text(x.id.padEnd(16))} ${state}${spend ? `   ${spend}` : ''}`);
+            const q = x.quota;
+            if (q?.windows?.length) for (const w of q.windows) outl.push(`      ${k.mute(String(w.name ?? '').replace(/_/g, ' ').padEnd(14))} ${bar(w.used ?? 0)}${w.resetsAt ? k.faint(`  resets in ${until(typeof w.resetsAt === 'number' && w.resetsAt < 1e12 ? w.resetsAt * 1000 : new Date(w.resetsAt).getTime())}`) : ''}`);
+            else if (q?.free) outl.push(`      ${k.mute('free models')}`);
+            else if (x.enabled !== false) outl.push(`      ${k.faint(x.harness === 'claude' ? 'no reading yet: it comes with its next call' : 'no reading yet: checking now, run /usage again in a moment')}`);
+          }
+        }
+        return log(outl.join('\n'));
+      }
+      case 'agent': {
+        const r = need(); const live = [...r.agents.values()].filter((x) => x.live);
+        if (a[0]) { const list = [...r.agents.values()]; const ag = list.find((x) => x.id === a[0] || x.id === `${a[0]}~`) ?? list.filter((x) => x.id.toLowerCase().startsWith(`${a[0].toLowerCase()}.`)).sort((x, y) => (y.t ?? 0) - (x.t ?? 0))[0]; if (!ag) throw new Error(`No agent ${a[0]}.`); return openLog(ag.id); }
+        if (!live.length) throw new Error('No agent is running. /agent <id> opens a finished one.');
+        focus = 'agents'; agSel = 0; return flash('↑↓ to choose, Enter to open its log');
+      }
       case 'log': {
         const r = need(); const id = a[0]; if (!id) throw new Error('usage: /log <agent or task>, e.g. /log T3 (see /agents)');
         const list = [...r.agents.values()];
         const ag = list.find((x) => x.id === id || x.id === `${id}~`) ?? list.filter((x) => x.id.toLowerCase().startsWith(`${id.toLowerCase()}.`)).sort((x, y) => (y.t ?? 0) - (x.t ?? 0))[0];
         if (!ag) throw new Error(`No agent ${id}. /agents lists them.`);
+        return openLog(ag.id);
         const n = bodyW() - 12;
         return log(['', head('◆', `${cap(ag.role ?? 'agent')} ${ag.id}`, `${ag.account ?? 'queued'}${ag.model ? ` · ${ag.model}` : ''}`, k.green), `  ${k.text(one(ag.title, n))}`,
           ...(ag.trail?.length ? ag.trail.slice(-25).map((l) => `  ${k.faint(new Date(l.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}  ${(l.k === 'err' ? k.red : l.k === 'tool' ? k.mute : k.text)(one(plainLine(l.x), n))}`) : [k.faint('  nothing seen since this screen opened; the web page has its full log')])].join('\n'));
@@ -368,6 +519,10 @@ export async function tui({ cl, started, mock }) {
   const lineStart = () => buf.lastIndexOf('\n', pos - 1) + 1;
   const lineEnd = () => { const i = buf.indexOf('\n', pos); return i < 0 ? buf.length : i; };
   const vert = (d) => {
+    if (view) { vScroll = Math.max(0, vScroll - d * 1); return; }
+    if (picker) { const n = pickItems().length; if (n) picker.sel = (picker.sel + d + n) % n; return; }
+    if (focus === 'agents') { if (d < 0 && agSel === 0) { focus = 'input'; return; } const r = cur && st.runs.get(cur); const n = r ? [...r.agents.values()].filter((x) => x.live).length : 0; agSel = Math.max(0, Math.min(n - 1, agSel + d)); return; }
+    if (d > 0 && !ask && hi < 0 && lineEnd() === buf.length) { const r = cur && st.runs.get(cur); if (r && [...r.agents.values()].some((x) => x.live)) { focus = 'agents'; agSel = 0; return; } }
     const pal = palette(); if (pal.length) { sel = (sel + d + pal.length) % pal.length; return; }
     const ls = lineStart(); const col = pos - ls;
     if (d < 0 && ls > 0) { const ps = buf.lastIndexOf('\n', ls - 2) + 1; pos = Math.min(ps + col, ls - 1); return; }
@@ -377,8 +532,13 @@ export async function tui({ cl, started, mock }) {
     if (hi >= hist.length) { hi = -1; buf = draft; } else { hi = Math.max(0, hi); buf = hist[hi]; }
     pos = buf.length;
   };
-  const page = (d) => { const H = out.rows || 30; scroll = Math.max(0, scroll + d * Math.max(3, H - 14)); };
+  const page = (d) => { if (view) { vScroll = Math.max(0, vScroll + d * Math.max(3, (out.rows || 30) - 6)); return; }
+    const H = out.rows || 30; scroll = Math.max(0, scroll + d * Math.max(3, H - 14)); };
   const enter = () => {
+    if (view) return;
+    if (picker) { const it = pickItems()[picker.sel]; if (it) settle(it); return; }
+    if (ask) { settle(buf); return; }
+    if (focus === 'agents') { const r = cur && st.runs.get(cur); const ag = r && [...r.agents.values()].filter((x) => x.live)[agSel]; if (ag) openLog(ag.id); return; }
     const pal = palette();
     if (pal.length) {
       const [n, ar] = pal[sel];
@@ -395,7 +555,7 @@ export async function tui({ cl, started, mock }) {
     if (f === 'C') { pos = ctrl ? wordRight() : Math.min(buf.length, pos + 1); return; }
     if (f === 'D') { pos = ctrl ? wordLeft() : Math.max(0, pos - 1); return; }
     if (f === 'H') { pos = lineStart(); return; }
-    if (f === 'F') { if (!buf) { scroll = 0; return; } pos = lineEnd(); return; }
+    if (f === 'F') { if (view) { vScroll = 0; return; } if (!buf) { scroll = 0; return; } pos = lineEnd(); return; }
     if (f === 'Z') return vert(-1);
     if (f === 'u') { const [code, m] = p.split(';').map(Number); if (code === 13) return m > 1 ? insert('\n') : enter(); if (code === 27) return escape(); return; }
     if (f === '~') {
@@ -411,6 +571,9 @@ export async function tui({ cl, started, mock }) {
   };
   let escAt = 0;
   const escape = () => {
+    if (view) { view = null; return; }
+    if (picker || ask) { settle(null); return; }
+    if (focus === 'agents') { focus = 'input'; return; }
     if (palette().length || buf.startsWith('/')) { buf = ''; pos = 0; return; }
     if (scroll) { scroll = 0; return; }
     const r = cur && st.runs.get(cur);
@@ -434,7 +597,9 @@ export async function tui({ cl, started, mock }) {
       if (m) { q = q.slice(m[0].length); csi('', m[1]); continue; }
       if (q[0] === '\x1b') {
         if (q.length === 1) { q = ''; escape(); break; }
-        const c2 = q[1]; q = q.slice(2);
+        const c2 = q[1];
+        if (!['\r', '\n', '\x7f', 'b', 'f'].includes(c2)) { q = q.slice(1); escape(); continue; } // a lone Esc, then a key
+        q = q.slice(2);
         if (c2 === '\r' || c2 === '\n') insert('\n');
         else if (c2 === '\x7f') { const i = wordLeft(); buf = buf.slice(0, i) + buf.slice(pos); pos = i; }
         else if (c2 === 'b') pos = wordLeft();
@@ -461,7 +626,17 @@ export async function tui({ cl, started, mock }) {
           if (buf) { buf = ''; pos = 0; break; }
           if (Date.now() - armed < 2000) return leave();
           armed = Date.now(); flash('Ctrl+C again to leave (the work goes on in the background); /stop ends the open chat'); break;
-        default: if (ch >= ' ') insert(ch);
+        default:
+          if (ch < ' ') break;
+          if (view || focus === 'agents') {
+            const r = cur && st.runs.get(cur);
+            const ag = view ? r?.agents.get(view) ?? r?.agents.get(`${view}~`) : r && [...r.agents.values()].filter((x) => x.live)[agSel];
+            if (ch === 'h' && ag?.live) { cl.call('POST', '/api/org/agent/handover', { runId: r.id, agentId: ag.id }).then(() => flash(`${ag.id}: handed over to another account`), (e) => flash(e.message)); break; }
+            if (view && ch === 'q') { view = null; break; }
+            if (view) break;
+            focus = 'input';
+          }
+          insert(ch);
       }
     }
     draw();
